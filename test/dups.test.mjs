@@ -49,6 +49,12 @@ test("超短条目不参与配对：2 个字的「端口」不能跟长条目算
 
 
 test("ymd 认秒级时间戳：1700000000 不能落到 1970", () => {
-  assert.equal(ymd(1700000000), "2023-11-15");
-  assert.equal(ymd(1700000000000), "2023-11-15");
+  // 这条只验「秒和毫秒被当成同一天」和「没掉回 1970」，不写死日期：
+  // ymd 按本地时区格式化，1700000000 在 UTC 是 11-14、在 +8 是 11-15，
+  // 写死会在 CI（UTC）上挂。
+  const d = new Date(1700000000 * 1000);
+  const want = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  assert.equal(ymd(1700000000), want);
+  assert.equal(ymd(1700000000000), want);
+  assert.notEqual(ymd(1700000000), "1970-01-01");
 });
