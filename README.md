@@ -62,6 +62,11 @@ mem once                  # 手动跑一轮（--dry 先看要写什么）
 mem search 端口冲突        # 查
 mem search --all 端口冲突  # 连已过时的一起查
 mem scan                  # 本机有哪些 harness 的会话，各多少
+mem harness               # 装没装、开没开、多少会话、目录在哪（--json 给程序看）
+mem harness off claude    # 这家以后不扫描、不推送
+mem harness dir claude ~/外置盘/.claude/projects   # 换目录（可给多个）
+mem harness add-dir claude ~/备份/claude           # 在现有目录之外再加一个
+mem harness exclude ~/work/secret-project          # 这个项目下的会话不收（re: 开头当正则）
 mem audit --all           # 对账：收了多少字、丢了多少字、为什么丢
 mem review 20             # 最近 20 条，人工扫一眼
 mem show <块id>            # 看这条结论对应的原文

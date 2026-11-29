@@ -21,7 +21,7 @@ import { archiveEntries } from "../core/archive.mjs";
 import { emptyText, failureText } from "../core/search-reason.mjs";
 import { remoteSearch, remoteTopics, remoteEntries, remoteArchive } from "../util/remote.mjs";
 import { readLog, readJsonLines, auditMessages, HARNESS_NAMES } from "../util/readers/index.mjs";
-import { listSessions, summarize } from "../util/harness.mjs";
+import { listSessions, summarize, detect, ROOTS } from "../util/harness.mjs";
 import { open, enqueueLog, processQueue } from "../core/jobs.mjs";
 import { serve, acquire, release, lockInfo } from "../core/serve.mjs";
 import { startUi } from "../core/ui.mjs";
@@ -39,6 +39,13 @@ const USAGE = `mem —— 把 harness 会话变成思源笔记里的记忆条目
                                   常驻：每轮找新会话 → 投队列 → 写思源
   mem once [--dry] [--no-model]   只跑一轮（处理完 inbox 就退）
   mem scan [--n 3] [--all]        列出本机各 harness 的会话
+  mem harness                     看本机各 harness：装没装、开没开、有多少会话
+  mem harness on|off <名字>       开关某一家（关掉的不再扫描、不推送）
+  mem harness dir <名字> <路径...> 换掉默认目录（可以给多个）
+  mem harness add-dir <名字> <路径> 在现有目录之外再加一个
+  mem harness reset <名字>        恢复默认目录
+  mem harness exclude <路径>      不收这个路径下的会话（re: 开头当正则）
+  mem harness unexclude <路径>    取消上面那条
   mem audit [文件...]             逐块对账：收了多少字、丢了多少、为什么丢
   mem digest                      按会话分组打印记忆（给人读，不写库）
   mem raw list [会话id]           看原文归档了哪些 part
@@ -310,6 +317,7 @@ async function cmdIngestLog(flags, args) {
 }
 
 function mb(n) {
+  if (!n || n < 0) return "0";
   return n >= 1048576 ? `${(n / 1048576).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1024))}KB`;
 }
 
@@ -331,6 +339,87 @@ function probe(file) {
   } catch (e) {
     return { error: e.message };
   }
+}
+
+/**
+ * 看/改「从哪儿收会话」。
+ *
+ * 不改代码只改配置：关掉某一家、换目录、把某个项目排除掉，都在这里。
+ * 面板在中心（服务器）上，看不到边缘机器的盘，所以这件事只能在本机做——
+ * 想让它进面板，得让 push 把清单报上去，那是另一件事。
+ */
+async function cmdHarness(flags, args) {
+  const cfg = loadConfig();
+  const names = ROOTS.map((r) => r.harness);
+  const action = String(args[0] ?? "").toLowerCase();
+
+  const patchDirs = (harness, list) => {
+    const clean = list.map((x) => String(x).replace(/\/+$/, "")).filter(Boolean);
+    if (!clean.length) throw new Error("要给目录");
+    saveConfig({ harness: { dirs: { [harness]: clean } } });
+    console.log(`${harness} 的目录已设为：${clean.join("、")}`);
+  };
+
+  if (action === "on" || action === "off") {
+    const name = args[1];
+    if (!names.includes(name)) throw new Error(`要给一个 harness：${names.join(" / ")}`);
+    const cur = new Set(cfg.harness?.disabled ?? []);
+    if (action === "off") cur.add(name);
+    else cur.delete(name);
+    saveConfig({ harness: { disabled: [...cur] } });
+    console.log(`${name} 已${action === "off" ? "停用：不再扫描，也不再推送" : "启用"}`);
+    return;
+  }
+
+  if (action === "dir" || action === "add-dir" || action === "reset") {
+    const name = args[1];
+    if (!names.includes(name)) throw new Error(`要给一个 harness：${names.join(" / ")}`);
+    if (action === "reset") {
+      // 写成 undefined，落盘时这个键会消失，loadConfig 再用内置默认补回来。
+      saveConfig({ harness: { dirs: { [name]: undefined } } });
+      console.log(`${name} 已恢复默认目录：${ROOTS.find((r) => r.harness === name)?.dir}`);
+      return;
+    }
+    const given = args.slice(2);
+    if (action === "add-dir") {
+      const cur = cfg.harness?.dirs?.[name]?.length ? cfg.harness.dirs[name] : [ROOTS.find((r) => r.harness === name)?.dir];
+      return patchDirs(name, [...new Set([...cur, ...given])]);
+    }
+    return patchDirs(name, given);
+  }
+
+  if (action === "exclude" || action === "unexclude") {
+    const target = args[1];
+    if (!target) throw new Error("要给一个路径（或 re: 开头的正则）");
+    const cur = (cfg.harness?.exclude ?? []).filter((x) => x !== target);
+    if (action === "exclude") cur.push(target);
+    saveConfig({ harness: { exclude: cur } });
+    console.log(action === "exclude" ? `已排除：${target}` : `已取消排除：${target}`);
+    return;
+  }
+
+  if (action && action !== "list") throw new Error(`不认识的用法：${action}（on/off/dir/add-dir/reset/exclude/unexclude）`);
+
+  const d = detect(cfg);
+  if (flags.json) {
+    console.log(JSON.stringify(d, null, 2));
+    return;
+  }
+  console.log("harness      状态   会话     大小  最新        目录");
+  for (const r of d.rows) {
+    const dirs = r.dirs.length > 1 ? `${r.dirs[0]}（+${r.dirs.length - 1}）` : r.dirs[0];
+    const missing = r.installed ? "" : "  ← 不存在";
+    console.log(
+      `${r.harness.padEnd(10)} ${(r.enabled ? "开" : "关").padEnd(5)} ${String(r.count).padStart(4)} ${mb(r.bytes).padStart(8)}  ${(r.count ? ago(r.newest) : "-").padEnd(11)} ${dirs}${missing}`
+    );
+  }
+  if (d.unsupported.length) {
+    console.log(`\n另外发现：${d.unsupported.join("、")}——装过，但还不会解析，收不进来。`);
+  }
+  if (d.extra || d.excluded) {
+    console.log(`额外目录 ${d.extra} 个，排除规则 ${d.excluded} 条。`);
+  }
+  console.log("\n关掉某一家：mem harness off claude；换目录：mem harness dir claude ~/外置盘/projects");
 }
 
 async function cmdScan(flags) {
@@ -1373,6 +1462,8 @@ async function main() {
       return cmdAudit(flags, rest);
     case "search":
       return cmdSearch(rest, flags);
+    case "harness":
+      return cmdHarness(flags, rest);
     case "dups":
       return cmdDups(rest, flags);
     case "review":
