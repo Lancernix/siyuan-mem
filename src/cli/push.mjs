@@ -9,9 +9,12 @@
  *
  * 这里不碰模型、不碰思源，所以边缘机器只需要一个可执行文件和一个地址。
  */
-import { statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { loadConfig, loadPushOffsets, savePushOffsets, offsetsOf, machineId, slicePlan } from "../util/config.mjs";
-import { listSessions } from "../util/harness.mjs";
+import { listSessions, detect } from "../util/harness.mjs";
 import { readLog } from "../util/readers/index.mjs";
 import { ymd } from "../util/ymd.mjs";
 
@@ -79,6 +82,60 @@ export async function pingPush({ to, token }) {
  * 顺序和中心那边一样讲究：读日志 → 推送 → 全部成功才记偏移。中途失败就停在
  * 旧的偏移上，下次整段重推；服务端按内容哈希判重，重推不会写两遍。
  */
+/** 版本号：装出来的包读 package.json；仓库里跑的是占位符 0.0.0-development，就写 dev。 */
+function clientVersion() {
+  try {
+    const p = join(dirname(fileURLToPath(import.meta.url)), "../../package.json");
+    const v = JSON.parse(readFileSync(p, "utf8")).version;
+    return v && !String(v).startsWith("0.0.0") ? String(v) : "dev";
+  } catch {
+    return "";
+  }
+}
+
+/** 家目录缩成 ~：上报是为了看「哪台机器收了多少」，不是为了把用户名和目录树搬到中心。 */
+function tidyPath(p) {
+  const home = homedir();
+  const s = String(p ?? "");
+  return home && s.startsWith(home) ? "~" + s.slice(home.length) : s;
+}
+
+/**
+ * 给中心的一份「本机来源清单」。
+ *
+ * 只报状态，不报内容：哪几家开着、各有多少会话、最近一次改动是什么时候。
+ * sessions 和中心实际收到的条目数是两回事——两个并排才能看出「装了但一条没推上来」。
+ */
+export function buildReport(machine, cfg = loadConfig()) {
+  const d = detect(cfg);
+  return {
+    machine,
+    at: Date.now(),
+    version: clientVersion(),
+    harnesses: d.rows.map((r) => ({
+      name: r.harness,
+      enabled: r.enabled,
+      dirs: r.dirs.map(tidyPath),
+      sessions: r.count,
+      bytes: r.bytes,
+      newest: r.newest,
+    })),
+    extra: d.extra,
+    excluded: d.excluded,
+    unsupported: d.unsupported,
+  };
+}
+
+/** 上报失败不影响推送本身：清单是给人看的，推上去的会话才是数据。 */
+async function sendReport({ to, token, machine }) {
+  await request(`${String(to).replace(/\/+$/, "")}/api/report`, {
+    method: "POST",
+    token,
+    body: buildReport(machine),
+    timeoutMs: 15_000,
+  });
+}
+
 export async function pushOnce({
   to,
   token = "",
@@ -90,6 +147,7 @@ export async function pushOnce({
   maxChars = 800_000,
   limit = 8,
   fromScratch = false,
+  report = false,
 } = {}) {
   if (!to) throw new Error("没有中心地址：mem push --to http://中心:7788，或者写进 config 的 push.to");
 
@@ -207,6 +265,16 @@ export async function pushOnce({
 
   if (!dry) savePushOffsets(all);
   sum.left = Math.max(0, candidates.length - limit);
+
+  // 清单每轮都报一次（很小），不跟「有没有新会话」绑定：刚关掉一家 harness 时，
+  // 恰恰是这一轮没有新内容、但最需要让中心看到状态变了。
+  if (report && !dry) {
+    try {
+      await sendReport({ to, token, machine });
+    } catch (e) {
+      log(`  ! 来源清单没报上去：${e.message}`);
+    }
+  }
   return sum;
 }
 
@@ -246,7 +314,7 @@ export async function pushWatch(opts = {}) {
     let pushed = 0;
     let failed = 0;
     try {
-      const r = await pushOnce({ ...opts, log: opts.log ?? (() => {}) });
+      const r = await pushOnce({ report: true, ...opts, log: opts.log ?? (() => {}) });
       pushed = r.sessions ?? 0;
       failed = r.failed ?? 0;
       const wait = nextGapMs({

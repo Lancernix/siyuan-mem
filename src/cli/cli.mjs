@@ -1067,6 +1067,8 @@ async function cmdPush(flags, args) {
     maxChars: cfg.push?.maxCharsPerRequest ?? 800_000,
     // 本机的推送进度对"另一个中心"没有意义：换中心时要全量重推，重复的由中心挡。
     fromScratch: Boolean(flags["from-scratch"]),
+    // 每轮顺手把「本机有哪几家 harness、各多少会话」报给中心，面板才有来源页。
+    report: !flags["no-report"],
     log: console.log,
   };
 

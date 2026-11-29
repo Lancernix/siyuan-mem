@@ -262,3 +262,33 @@ test("秒级时间戳要换算成毫秒，脏时间戳要丢掉", async (t) => {
   assert.equal(payload.turns[0].at, sec * 1000, "秒级要换算成毫秒");
   assert.equal(payload.turns[3].at, undefined, "1970 附近的脏时间戳要丢掉");
 });
+
+test("来源上报：没 token 拒收，有 token 落盘，缺 machine 400", async (t) => {
+  const s = await boot(t);
+  const send = (body, token = TOKEN) =>
+    fetch(`${s.url}/api/report`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+  const body = {
+    machine: "mac-mini",
+    at: Date.now(),
+    version: "0.1.9",
+    harnesses: [{ name: "claude", enabled: true, dirs: ["~/.claude/projects"], sessions: 12, bytes: 1024, newest: Date.now() }],
+    extra: 0,
+    excluded: 0,
+    unsupported: ["codex"],
+  };
+  assert.equal((await send(body, "wrong")).status, 401);
+  assert.equal((await send(body)).status, 200);
+
+  const { readReports } = await import("../src/core/sources.mjs");
+  const r = readReports();
+  assert.equal(r.machines.length, 1);
+  assert.equal(r.machines[0].machine, "mac-mini");
+  assert.equal(r.machines[0].harnesses[0].name, "claude");
+  assert.deepEqual(r.machines[0].unsupported, ["codex"]);
+
+  assert.equal((await send({ harnesses: [] })).status, 400);
+});

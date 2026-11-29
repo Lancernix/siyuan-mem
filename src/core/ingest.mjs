@@ -24,6 +24,7 @@ import { listTopics, listEntries } from "./browse.mjs";
 import { archiveEntries } from "./archive.mjs";
 import { STATUSES } from "./store.mjs";
 import { failureText } from "./search-reason.mjs";
+import { saveReport } from "./sources.mjs";
 import { normalizeSource } from "../util/source.mjs";
 
 function json(res, code, body) {
@@ -350,6 +351,31 @@ export function startIngest({
     if (url.pathname === "/api/topics") return handleBrowse(req, res, url, "topics");
     if (url.pathname === "/api/entries") return handleBrowse(req, res, url, "entries");
     if (url.pathname === "/api/archive") return handleArchive(req, res);
+
+    /**
+     * 边缘上报「本机装了哪些 harness、开了哪些、多少会话」。
+     *
+     * 和 /api/ingest 共用 token：同一台机器对中心只有一个凭据。只存状态、不落库，
+     * 所以走单独的 64KB 上限——它不是会话正文。
+     */
+    if (url.pathname === "/api/report") {
+      if (req.method !== "POST") return json(res, 405, { error: "只接 POST" });
+      const gate = auth(req);
+      if (!gate.ok) return json(res, gate.code, { error: gate.error });
+      let body;
+      try {
+        body = JSON.parse(await readBody(req, 64 * 1024));
+      } catch (e) {
+        if (e.close) res.setHeader("connection", "close");
+        return json(res, e.status ?? 400, { error: e.status ? e.message : `JSON 读不出来：${e.message}` });
+      }
+      try {
+        saveReport(body);
+      } catch (e) {
+        return json(res, 400, { error: e.message });
+      }
+      return json(res, 200, { ok: true });
+    }
 
     if (url.pathname !== "/api/ingest") return json(res, 404, { error: "没有这个接口" });
     if (req.method !== "POST") return json(res, 405, { error: "只接 POST" });

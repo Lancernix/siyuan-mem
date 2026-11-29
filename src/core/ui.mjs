@@ -28,6 +28,7 @@ import {
 import { lockInfo, roundStatus } from "./serve.mjs";
 import { searchEntries } from "./search.mjs";
 import { failureText } from "./search-reason.mjs";
+import { readReports } from "./sources.mjs";
 import { listTopics, listEntries } from "./browse.mjs";
 import { ATTR, attrOf } from "./store.mjs";
 import { stripRawLink } from "../util/raw.mjs";
@@ -270,6 +271,41 @@ async function dayEntries(date, limit = 100) {
     };
   });
 }
+
+/**
+ * 库里各 harness 的产出：条目数、最后一条的日期。
+ *
+ * 这是「事实」，跟边缘上报的「意图」（装了多少会话）并排看，差值就是漏收。
+ * 缓存 30 秒：面板打开来源页会连着刷几次，SQL 扫两千行不值得每次都跑。
+ */
+let harnessCache = { at: 0, value: [] };
+async function harnessCounts() {
+  if (Date.now() - harnessCache.at < 30_000) return harnessCache.value;
+  const { sy, cfg } = open();
+  const notebook = await resolveNotebookId(sy, cfg);
+  const rows = await sy.sql(
+    `SELECT ial FROM blocks
+      WHERE type='p' AND box='${notebook}' AND ial LIKE '%${ATTR.hash}="%'
+        AND ial NOT LIKE '%${ATTR.status}="archived"%'
+      LIMIT 10000`
+  );
+  if (!Array.isArray(rows)) return [];
+  const map = new Map();
+  for (const r of rows) {
+    const h = attrOf(r.ial, ATTR.source) || "unknown";
+    const g = map.get(h) ?? { harness: h, entries: 0, current: 0, lastDate: "" };
+    g.entries++;
+    if (attrOf(r.ial, ATTR.status) !== "superseded") g.current++;
+    const d = attrOf(r.ial, ATTR.date) || "";
+    if (d > g.lastDate) g.lastDate = d;
+    map.set(h, g);
+  }
+  harnessCache = { at: Date.now(), value: [...map.values()].sort((a, b) => b.entries - a.entries) };
+  return harnessCache.value;
+}
+
+/** 超过这么久没上报就标「可能离线」：推送最长退到 1 小时，三倍给足余量。 */
+const REPORT_STALE_MS = 3 * 60 * 60 * 1000;
 
 /**
  * 今天的写入/合并计数，用来在面板上盯「合并率」。
@@ -605,6 +641,19 @@ function authFailed(req) {
         if (r.failed)
           return json(503, { error: `检索失败：${failureText(r.reason, r.detail)}`, reason: r.reason });
         return json(200, r);
+      }
+      if (req.method === "GET" && url.pathname === "/api/sources") {
+        // 清单来自磁盘、条目数来自思源：后者挂了也要把清单显示出来，
+        // 否则「思源卡了一下」会让人以为边缘全断了。降级成一个提示。
+        const { machines } = readReports();
+        let received = [];
+        let degraded = "";
+        try {
+          received = await harnessCounts();
+        } catch (e) {
+          degraded = e.message;
+        }
+        return json(200, { machines, received, degraded, staleAfterMs: REPORT_STALE_MS, now: Date.now() });
       }
       if (req.method === "GET" && url.pathname === "/api/settings") {
         try {

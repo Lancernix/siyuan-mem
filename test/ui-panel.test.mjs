@@ -212,3 +212,27 @@ test("所有默认参数原样保存都要通过：新增字段自动纳入", as
     for (const k of keys) assert.equal(saved[group][k], cfg[group][k], `${group}.${k} 没原样落盘`);
   }
 });
+
+test("来源接口：要鉴权；有上报时返回机器清单，思源读不到也不 5xx", async (t) => {
+  const ui = await boot(t, { auth: AUTH });
+  assert.equal((await get(ui, "/api/sources")).status, 401);
+
+  const { saveReport } = await import("../src/core/sources.mjs");
+  saveReport({
+    machine: "mbp",
+    version: "0.1.9",
+    harnesses: [{ name: "claude", enabled: false, sessions: 2, bytes: 10, newest: 1, dirs: ["~/.claude/projects"] }],
+    extra: 0,
+    excluded: 0,
+    unsupported: [],
+  });
+  const r = await get(ui, "/api/sources", basic(AUTH));
+  assert.equal(r.status, 200);
+  const d = await r.json();
+  assert.equal(d.machines[0].machine, "mbp");
+  assert.equal(d.machines[0].harnesses[0].enabled, false);
+  assert.ok(d.staleAfterMs > 0);
+  // 这个用例里没有真思源：条目数降级为空，但清单照样返回。
+  assert.deepEqual(d.received, []);
+  assert.ok(typeof d.degraded === "string");
+});

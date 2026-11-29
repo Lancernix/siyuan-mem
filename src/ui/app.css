@@ -438,6 +438,17 @@ body.resizing { cursor: col-resize; user-select: none; }
   box-shadow: var(--shadow-float, 0 8px 28px rgba(0, 0, 0, 0.42));
   z-index: var(--z-drawer);
 }
+/* 来源页：每台机器一张卡。stale 整卡降透明度，warn 行标黄。 */
+.src-card { border: 1px solid var(--border); border-radius: var(--r-sm); padding: var(--sp-3); margin-bottom: var(--sp-3); }
+.src-card.stale { opacity: 0.55; }
+.src-head { display: flex; align-items: baseline; gap: var(--sp-3); margin-bottom: var(--sp-2); flex-wrap: wrap; }
+.src-head b { font-size: var(--fs-sm); color: var(--text-1); }
+.src-head .muted { font-size: var(--fs-2xs); color: var(--text-4); }
+.drawer-body tr.warn-row td { background: var(--st-warn-bg); color: var(--st-warn-fg); }
+.drawer-body .off { color: var(--text-4); }
+.src-title { font-size: var(--fs-sm); color: var(--text-2); margin: var(--sp-5) 0 var(--sp-2); font-weight: var(--fw-semi); }
+.drawer-body .note { font-size: var(--fs-2xs); color: var(--text-4); line-height: var(--lh-relaxed); margin-top: var(--sp-2); }
+
 .drawer-head { display: flex; align-items: center; gap: var(--sp-2); padding: 0 var(--sp-5); border-bottom: 1px solid var(--border); }
 .drawer-head .tabs { display: flex; gap: var(--sp-4); }
 .drawer-head .tabs button {

@@ -31,6 +31,8 @@ const S = {
   /** 话题 → 条目。点回看过的话题先出旧数据再刷新，省掉一秒白屏。 */
   cache: new Map(),
   drawer: { open: false, tab: "queue" },
+  /** 来源页：边缘上报的清单 + 库里实际收到的条目。不在 state 轮询里，打开才拉。 */
+  sources: null,
   settings: { open: false, tab: "model", data: null },
   notice: "",
   /** 当前浏览维度：话题 / 会话（时间线还没做） */
@@ -374,14 +376,17 @@ function renderState() {
 }
 
 /* ---------- worker 抽屉 ---------- */
-const TABS = ["queue", "dead", "log", "model"];
+const TABS = ["queue", "dead", "log", "model", "sources"];
 
 function openDrawer(open) {
   S.drawer.open = open;
   $("drawer").hidden = !open;
   $("scrim").hidden = !open;
   $("drawer-label").textContent = open ? "收起" : "展开";
-  if (open) renderDrawer();
+  if (open) {
+    renderDrawer();
+    if (S.drawer.tab === "sources") loadSources();
+  }
 }
 
 function drawerHead(pairs) {
@@ -427,6 +432,8 @@ function renderDrawer() {
   } else if (S.drawer.tab === "log") {
     const lines = st.log ?? [];
     body = lines.length ? `<pre class="log">${esc(lines.join("\n"))}</pre>` : `<p class="empty">今天还没有日志。</p>`;
+  } else if (S.drawer.tab === "sources") {
+    body = renderSources();
   } else {
     const m = st.model ?? {};
     const use = st.usage ?? {};
@@ -441,6 +448,81 @@ function renderDrawer() {
   }
 
   $("drawer-body").innerHTML = notice + body;
+}
+
+function relTime(ts) {
+  const ms = Date.now() - Number(ts || 0);
+  if (!ts || ms < 0) return "—";
+  if (ms < 60_000) return "刚刚";
+  if (ms < 3600_000) return `${Math.round(ms / 60_000)} 分钟前`;
+  if (ms < 86400_000) return `${Math.round(ms / 3600_000)} 小时前`;
+  return `${Math.round(ms / 86400_000)} 天前`;
+}
+
+async function loadSources() {
+  try {
+    S.sources = await getJSON("api/sources");
+  } catch (e) {
+    S.sources = { error: e.message, machines: [], received: [] };
+  }
+  renderDrawer();
+}
+
+/**
+ * 来源页：机器 × harness 的「意图」，和库里各来源的「事实」。
+ *
+ * 三处高亮是有意为之：上报过期（可能离线）、装了但一条没入库（漏收/被判重吃光）、
+ * 本地关掉了（不是故障，别让人以为坏了）。
+ */
+function renderSources() {
+  const d = S.sources;
+  if (!d) return `<p class="empty">读取中…</p>`;
+  if (d.error) return `<p class="empty">读不出来：${esc(d.error)}</p>`;
+
+  const rec = new Map((d.received ?? []).map((r) => [r.harness, r]));
+  const machines = d.machines ?? [];
+  const cards = machines.map((m) => {
+    const stale = d.now - (m.receivedAt ?? 0) > (d.staleAfterMs ?? 10800000);
+    const rows = (m.harnesses ?? [])
+      .map((h) => {
+        const got = rec.get(h.name);
+        const warn = h.sessions > 0 && (!got || got.entries === 0);
+        const cells = [
+          `<td>${esc(h.name)}</td>`,
+          `<td>${h.enabled ? "开" : '<span class="off">已关闭</span>'}</td>`,
+          `<td class="num">${h.sessions ?? 0}</td>`,
+          `<td class="num">${h.newest ? relTime(h.newest) : "—"}</td>`,
+          `<td class="num">${got ? got.entries : 0}</td>`,
+        ];
+        return `<tr class="${warn ? "warn-row" : ""}">${cells.join("")}</tr>`;
+      })
+      .join("");
+    return `<div class="src-card ${stale ? "stale" : ""}">
+      <div class="src-head">
+        <b>${esc(m.machine)}</b>
+        <span class="muted">${esc(m.version || "—")}</span>
+        <span class="muted">${stale ? "可能离线 · " : ""}${relTime(m.receivedAt)}上报</span>
+      </div>
+      <table><thead><tr><th>harness</th><th>状态</th><th class="num">会话</th><th class="num">最近</th><th class="num">已入库</th></tr></thead>
+      <tbody>${rows || `<tr><td colspan="5" class="empty">没有上报任何来源</td></tr>`}</tbody></table>
+      ${m.unsupported?.length ? `<p class="note">装过但收不了：${esc(m.unsupported.join("、"))}</p>` : ""}
+    </div>`;
+  });
+
+  if (d.degraded) return `${cards.join("") || `<p class="empty">还没有机器上报过。</p>`}
+    <p class="note">库里的条目数暂时读不出来（${esc(d.degraded)}），下面这栏可能是空的。</p>`;
+
+  const received = (d.received ?? []).length
+    ? `<table><thead><tr><th>来源</th><th class="num">条目</th><th class="num">在用的</th><th class="num">最近</th></tr></thead><tbody>
+        ${d.received
+          .map((r) => `<tr><td>${esc(r.harness)}</td><td class="num">${r.entries}</td><td class="num">${r.current}</td><td class="num">${esc(r.lastDate || "—")}</td></tr>`)
+          .join("")}
+      </tbody></table>`
+    : `<p class="empty">库里还没有带来源标记的条目。</p>`;
+
+  return `${cards.join("") || `<p class="empty">还没有机器上报过。边缘跑一轮 <code>mem push</code> 就会出现在这里。</p>`}
+    <h3 class="src-title">库里实际收到的</h3>${received}
+    <p class="note">「会话」是边缘扫描到多少，「已入库」是中心真写进去多少。差得远说明没推上来，或者全被判重吃掉了。</p>`;
 }
 
 let toastTimer = 0;
@@ -917,11 +999,13 @@ function wire() {
   $("drawer-close").addEventListener("click", () => openDrawer(false));
   $("scrim").addEventListener("click", () => openDrawer(false));
   $("drawer-tabs").addEventListener("click", (e) => {
+    // 切到来源页时顺手拉一次；它不在 state 的 10 秒轮询里，SQL 聚合没必要每轮跑。
     const b = e.target.closest("button[data-tab]");
     if (!b) return;
     S.drawer.tab = b.dataset.tab;
     S.notice = "";
     renderDrawer();
+    if (S.drawer.tab === "sources") loadSources();
   });
   $("btn-run").addEventListener("click", () => postAction("api/run", "跑一轮"));
   $("btn-retry").addEventListener("click", () => postAction("api/retry?all=1", "重跑死信"));
