@@ -14,8 +14,8 @@
  *    空结果给可操作的兜底——不依赖客户端的系统提示词。
  */
 import { createInterface } from "node:readline";
-import { createRequire } from "node:module";
 import { emptyText, failureText } from "../core/search-reason.mjs";
+import { appVersion } from "../util/version.mjs";
 
 const PROTOCOL = "2024-11-05";
 
@@ -33,15 +33,13 @@ const INSTRUCTIONS = `这个 MCP 是一套跨会话的长期记忆（用户的�
 用法：memory_search 是默认入口，有关键词就直接搜；没命中或不知道话题叫什么，先 memory_topics 看目录，再用 memory_entries 翻该话题下的条目。引用记忆时带上它的日期和话题，方便核对。查不到就说没记过，别编。
 反过来，用户说某条「记错了 / 没用 / 只是当时试试」时，用 memory_archive 把它收起来——不删、可撤销，但不要自己判断哪条该归档。`;
 /**
- * 版本从包自己的 package.json 读。
+ * 版本从 util/version.mjs 取：发布包读 package.json，仓库里读 git tag。
  *
  * 这里以前写死 "0.1.0"，发到 0.1.3 还报 0.1.0。而 serverInfo.version 恰恰是排查
  * 「客户端到底加载了哪一版」的第一条线索——写死等于永远给错答案。
- * CI 发布时那份 package.json 会被改成 tag 的版本，这里读到的就是真版本；
- * 本地开发副本读到 0.0.0-development，一眼能看出不是发布态。
+ * 现在仓库里跑会报 `0.1.10-dirty` 这种带 tag 的版本，一眼能看出是开发态哪一版。
  */
-const { version: VERSION } = createRequire(import.meta.url)("../../package.json");
-const SERVER = { name: "siyuan-mem", version: VERSION };
+const SERVER = { name: "siyuan-mem", version: appVersion() };
 
 /**
  * 只读工具都只读本机记忆库，annotation 逐项写死，不吃规范默认值：

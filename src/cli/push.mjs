@@ -9,13 +9,11 @@
  *
  * 这里不碰模型、不碰思源，所以边缘机器只需要一个可执行文件和一个地址。
  */
-import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { loadConfig, loadPushOffsets, savePushOffsets, offsetsOf, machineId, slicePlan } from "../util/config.mjs";
 import { listSessions, detect } from "../util/harness.mjs";
 import { readLog } from "../util/readers/index.mjs";
+import { appVersion } from "../util/version.mjs";
 import { ymd } from "../util/ymd.mjs";
 
 /**
@@ -82,15 +80,9 @@ export async function pingPush({ to, token }) {
  * 顺序和中心那边一样讲究：读日志 → 推送 → 全部成功才记偏移。中途失败就停在
  * 旧的偏移上，下次整段重推；服务端按内容哈希判重，重推不会写两遍。
  */
-/** 版本号：装出来的包读 package.json；仓库里跑的是占位符 0.0.0-development，就写 dev。 */
+/** 版本号：装出来的包读 package.json，仓库里跑读 git tag。 */
 function clientVersion() {
-  try {
-    const p = join(dirname(fileURLToPath(import.meta.url)), "../../package.json");
-    const v = JSON.parse(readFileSync(p, "utf8")).version;
-    return v && !String(v).startsWith("0.0.0") ? String(v) : "dev";
-  } catch {
-    return "";
-  }
+  return appVersion();
 }
 
 /** 家目录缩成 ~：上报是为了看「哪台机器收了多少」，不是为了把用户名和目录树搬到中心。 */
