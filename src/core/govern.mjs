@@ -694,13 +694,17 @@ export async function undoBatches({ store, pattern, dry = false } = {}) {
   const found = listBatches({ pattern });
   if (!found.length) throw new Error(`没有匹配 ${pattern} 的批次备份`);
   const out = { pattern, dry, batches: [], changed: 0, skipped: 0, failed: 0 };
+  // 同一批条目可能出现在多个备份里（先失败一半、后来重试补上的那种）：干跑不改状态，
+  // 逐批相加会把同一条算两次。所以「改动数」按去重后的条目算，批明细照旧给。
+  const changedIds = new Set();
   for (const b of found) {
     const r = await undoBatch({ store, batchId: b.batchId, dry });
     out.batches.push({ batchId: b.batchId, changed: r.changed.length, skipped: r.skipped.length, failed: r.failed.length });
-    out.changed += r.changed.length;
+    for (const c of r.changed) changedIds.add(c.id);
     out.skipped += r.skipped.length;
     out.failed += r.failed.length;
   }
+  out.changed = changedIds.size;
   return out;
 }
 

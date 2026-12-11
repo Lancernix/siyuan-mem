@@ -240,3 +240,15 @@ test("通配也认落地时间：批次号跟日期无关时，按日期照样�
   assert.deepEqual(hits, ["rack-77"]);
   assert.ok(listBatches({ pattern: "rack-7*" }).length === 2, "批次号前缀照样能匹配");
 });
+
+test("多批撤销的改动数按条目去重，同一批条目出现两次不算两次", async () => {
+  const mk = (id, items) => writeFileSync(join(GOVERN_DIR, `backup-${id}.json`), JSON.stringify({ batchId: id, at: "2026-10-07T10:00:00.000Z", items }, null, 2));
+  mk("dup-1", [{ action: "supersede", id: "same", keepId: "k", priorStatus: "current" }]);
+  mk("dup-2", [{ action: "supersede", id: "same", keepId: "k", priorStatus: "current" }, { action: "archive", id: "only", priorStatus: "current" }]);
+  const store = fakeStore([{ id: "same" }, { id: "only" }]);
+  store.status.set("same", "superseded");
+  store.status.set("only", "archived");
+  const r = await undoBatches({ store, pattern: "dup-*", dry: true });
+  assert.equal(r.batches.length, 2);
+  assert.equal(r.changed, 2, "same 只算一次，加上 only 一共 2 条");
+});
