@@ -595,6 +595,23 @@ export class Store {
   }
 
   /**
+   * 块在不在、现在什么状态、被谁取代。
+   *
+   * statusOf 对「块不存在」和「块在但没有 status 属性」都返回空串，两个含义差很多：
+   * 前者是块没了（不能算已处置），后者是正常条目（按 current 处理）。治理的落地
+   * 计数必须分得清这两件事，所以单独给一个能区分的方法，statusOf 的语义不动。
+   */
+  async blockState(id) {
+    if (!id) return { exists: false, status: "", by: "" };
+    const rows = await this.#sy.sql(
+      `SELECT ial FROM blocks WHERE id='${String(id).replace(/'/g, "''")}' LIMIT 1`
+    );
+    if (!rows?.[0]) return { exists: false, status: "", by: "" };
+    const ial = rows[0].ial;
+    return { exists: true, status: attrOf(ial, ATTR.status) || "current", by: attrOf(ial, ATTR.supersededBy) };
+  }
+
+  /**
    * 把一条标成被取代。不删，也不动它的原文指针——
    * 改主意的时候最想知道的就是「之前为什么那么想」，那段原话就在旧指针里。
    */

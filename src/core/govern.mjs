@@ -420,19 +420,35 @@ export function renderJudgeItems(items) {
   return lines.join("\n");
 }
 
-/** 报告 → 裁决题面。成对的先给（两边的信息量最大），单条在后。 */
+/**
+ * 报告 → 裁决题面。
+ *
+ * 不能「先把成对的铺完再拼单条」：库一大，成对候选能有几千条，CLI 又按
+ * limit=1000 取，结果高精度的 D1/D3/B 整组被挤掉（实测 2000 对 + 3 条残渣 +
+ * 2406 条零命中时，题面里一条残渣都没有）。改成加权轮转：每轮先取 2 条成对、
+ * 每个单条组各 1 条，谁都不会被饿死。
+ */
 export function candidatesOf(report, { limit = 12 } = {}) {
+  const cap = Math.max(0, Number(limit) || 12);
+  const pairs = (report.similar ?? []).map((p) => ({ kind: "pair", entity: p.entity, keep: p.keep, drop: p.drop, sim: p.sim }));
+  const d1 = (report.rules?.D1?.items ?? []).map((it) => ({ kind: "single", rule: "D1", id: it.id, entity: it.entity, text: it.text }));
+  const d3 = (report.rules?.D3?.items ?? []).map((it) => ({ kind: "single", rule: "D3", id: it.id, entity: it.entity, text: it.text }));
+  const zero = (Array.isArray(report.zeroHit) ? report.zeroHit : []).map((it) => ({ kind: "single", rule: "B", id: it.id, entity: it.entity, text: String(it.text ?? ""), hits: it.hits, last: it.last }));
+
   const out = [];
-  for (const p of report.similar) {
-    out.push({ kind: "pair", entity: p.entity, keep: p.keep, drop: p.drop, sim: p.sim });
+  const cursor = { pair: 0, d1: 0, d3: 0, b: 0 };
+  const take = (arr, key, n) => {
+    for (let k = 0; k < n && out.length < cap && cursor[key] < arr.length; k++) out.push(arr[cursor[key]++]);
+  };
+  while (out.length < cap) {
+    const before = out.length;
+    take(pairs, "pair", 2);
+    take(d1, "d1", 1);
+    take(d3, "d3", 1);
+    take(zero, "b", 1);
+    if (out.length === before) break;
   }
-  for (const it of report.rules.D1.items) out.push({ kind: "single", rule: "D1", id: it.id, entity: it.entity, text: it.text });
-  for (const it of report.rules.D3.items) out.push({ kind: "single", rule: "D3", id: it.id, entity: it.entity, text: it.text });
-  // B 组（零命中）之前只出现在报告里、从不进题面：renderMarkdown 和 README 都写
-  // 「D1 / D3 / A / B 交模型裁决」，实际 candidatesOf 只拼了 A / D1 / D3，B 组
-  // 的门槛和候选白算了。补在这里，门槛（queries >= minQueries）仍由 buildReport 把关。
-  for (const it of Array.isArray(report.zeroHit) ? report.zeroHit : []) out.push({ kind: "single", rule: "B", id: it.id, entity: it.entity, text: String(it.text ?? ""), hits: it.hits, last: it.last });
-  return out.slice(0, Math.max(0, Number(limit) || 12));
+  return out;
 }
 
 /**
@@ -569,13 +585,15 @@ export async function applyDecisions({ store, decisions = [], cfg = {}, total = 
   // current 还是 superseded」，restore 的语义就是回到归档前，不是一律回 current。
   const items = [];
   for (const d of plan) {
-    let prior = "";
+    let st = { exists: true, status: "" };
     try {
-      prior = await store.statusOf(d.id);
+      // blockState 而不是 statusOf：后者对「块不存在」和「块在但没有 status 属性」
+      // 都返回空串，用它判 missing 会把正常条目误判成块没了。
+      st = (await store.blockState(d.id)) ?? { exists: true, status: "" };
     } catch {
-      /* 查不到状态也继续：备份里留空，撤销时按 current 处理 */
+      /* 查不出来就当作存在：宁可报成功也不要漏处置 */
     }
-    items.push({ ...d, priorStatus: prior || "current", missing: !prior });
+    items.push({ ...d, priorStatus: st.status || "current", missing: st.exists === false });
   }
   const backupPath = join(GOVERN_DIR, `backup-${id}.json`);
   writeFileSync(backupPath, JSON.stringify({ batchId: id, at: new Date(now).toISOString(), items }, null, 2) + "\n", { mode: 0o600 });
@@ -641,8 +659,16 @@ export async function undoBatch({ store, batchId, dry = false, now = Date.now() 
         if ((r?.changed ?? []).length) changed.push({ id: it.id, to: it.priorStatus || "current" });
         else failed.push({ id: it.id, error: "restore 没有改动" });
       } else if (it.action === "supersede") {
-        if (cur !== "superseded") {
-          skipped.push({ id: it.id, why: `当前是 ${cur || "未知"}，不是 superseded 状态` });
+        const st = await store.blockState(it.id).catch(() => null);
+        const at = st?.status || cur;
+        if (at !== "superseded") {
+          skipped.push({ id: it.id, why: `当前是 ${at || "未知"}，不是 superseded 状态` });
+          continue;
+        }
+        // 本批撤了 A→B，之后 A 又可能被正常写入取代成 A→C：那时把 A 恢复成 current
+        // 就是把一条已被取代的旧结论重新推回召回列表。只认取代指针还是本批的 keepId。
+        if (it.keepId && st?.by && st.by !== it.keepId) {
+          skipped.push({ id: it.id, why: `已被之后的写入再次取代（→ ${st.by}），不回滚` });
           continue;
         }
         if (dry) { changed.push({ id: it.id, to: it.priorStatus || "current" }); continue; }

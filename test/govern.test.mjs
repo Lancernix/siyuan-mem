@@ -223,6 +223,7 @@ function fakeStore() {
   return {
     calls,
     statusOf: async () => "current",
+    blockState: async (id) => ({ exists: true, status: "current", by: "" }),
     supersede: async (id, keepId) => calls.push({ kind: "supersede", id, keepId }),
     archive: async (ids, { reason } = {}) => {
       calls.push({ kind: "archive", ids, reason });
@@ -346,6 +347,7 @@ test("D5 报告里正文要打码，密钥不能整串落盘", () => {
 test("块不存在时记为失败，不冒充已处置", async () => {
   const store = fakeStore();
   store.statusOf = async () => "";
+  store.blockState = async () => ({ exists: false, status: "", by: "" });
   const r = await applyDecisions({ store, decisions: [{ id: "gone", action: "archive" }], cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-missing" });
   assert.equal(r.done.length, 0);
   assert.equal(r.failed.length, 1);
@@ -387,8 +389,9 @@ test("undo 按备份整批回放：archive 走 restore，supersede 走 unsuperse
   ];
   const applied = await applyDecisions({ store, decisions, cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-undo" });
   assert.equal(applied.done.length, 2);
-  // 模拟写完之后的真实状态
+  // 模拟写完之后的真实状态（undo 走 blockState，statusOf 只在 archive 分支用）
   store.statusOf = async (id) => (id === "a" ? "archived" : "superseded");
+  store.blockState = async (id) => ({ exists: true, status: id === "a" ? "archived" : "superseded", by: id === "b" ? "keep" : "" });
   const dry = await undoBatch({ store, batchId: applied.batchId, dry: true });
   assert.equal(dry.changed.length, 2);
   assert.equal(store.calls.length, 2);
@@ -402,7 +405,47 @@ test("undo 遇到已经不是原状态的就跳过，不硬改", async () => {
   const store = fakeStore();
   await applyDecisions({ store, decisions: [{ id: "a", action: "archive" }], cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-undo2" });
   store.statusOf = async () => "current";
+  store.blockState = async () => ({ exists: true, status: "current", by: "" });
   const r = await undoBatch({ store, batchId: "t-undo2" });
   assert.equal(r.changed.length, 0);
   assert.equal(r.skipped.length, 1);
+});
+
+test("题面配额轮转：成对再多也挤不掉 D1 和 B 组", () => {
+  const pairs = Array.from({ length: 2000 }, (_, i) => ({ keep: { id: `k${i}` }, drop: { id: `d${i}` }, entity: "e", sim: 0.9 }));
+  const report = {
+    similar: pairs,
+    zeroHit: Array.from({ length: 2406 }, (_, i) => ({ id: `z${i}`, entity: "e", text: "零命中条目" })),
+    rules: { D1: { items: [{ id: "r1", entity: "e", text: "好的" }, { id: "r2", entity: "e", text: "哈哈行" }, { id: "r3", entity: "e", text: "嗯嗯" }] }, D3: { items: [{ id: "p1", entity: "e", text: "刚才改成 5 分钟" }] } },
+  };
+  const items = candidatesOf(report, { limit: 12 });
+  assert.equal(items.length, 12);
+  assert.ok(items.some((i) => i.rule === "D1"), "D1 不该被成对候选挤掉");
+  assert.ok(items.some((i) => i.rule === "B"), "B 组不该被成对候选挤掉");
+  assert.ok(items.some((i) => i.kind === "pair"));
+});
+
+test("块在但没有 status 属性时按 current 处置，不算块不存在", async () => {
+  const store = fakeStore();
+  store.blockState = async () => ({ exists: true, status: "", by: "" });
+  const r = await applyDecisions({ store, decisions: [{ id: "noattr", action: "archive" }], cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-noattr" });
+  assert.equal(r.failed.length, 0);
+  assert.equal(r.done.length, 1);
+  const backup = JSON.parse(readFileSync(join(GOVERN_DIR, "backup-t-noattr.json"), "utf8"));
+  assert.equal(backup.items[0].priorStatus, "current");
+});
+
+test("undo 不把「之后又被正常取代」的条目恢复成 current", async () => {
+  const store = fakeStore();
+  await applyDecisions({ store, decisions: [{ id: "old", action: "supersede", keepId: "keepA" }], cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-undo3" });
+  // 本批撤了 old→keepA，之后正常写入把 old 取代成 old→keepB
+  store.blockState = async () => ({ exists: true, status: "superseded", by: "keepB" });
+  const r = await undoBatch({ store, batchId: "t-undo3" });
+  assert.equal(r.changed.length, 0);
+  assert.equal(r.skipped.length, 1);
+  assert.match(r.skipped[0].why, /再次取代/);
+  // 取代指针还是本批的 keepId 时才回滚
+  store.blockState = async () => ({ exists: true, status: "superseded", by: "keepA" });
+  const r2 = await undoBatch({ store, batchId: "t-undo3" });
+  assert.equal(r2.changed.length, 1);
 });

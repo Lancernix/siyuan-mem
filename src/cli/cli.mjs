@@ -19,7 +19,7 @@ import { listTopics, listEntries } from "../core/browse.mjs";
 import { findDuplicates, pickPairs } from "../core/dups.mjs";
 import { buildReport, renderMarkdown, applyDecisions, undoBatch, candidatesOf, judgeCandidates, itemKey, loadJudged, appendJudged, GOVERN_DIR } from "../core/govern.mjs";
 import { hitCounts } from "../core/hits.mjs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { archiveEntries } from "../core/archive.mjs";
 import { emptyText, failureText } from "../core/search-reason.mjs";
 import { remoteSearch, remoteTopics, remoteEntries, remoteArchive } from "../util/remote.mjs";
@@ -65,6 +65,7 @@ const USAGE = `mem —— 把 harness 会话变成思源笔记里的记忆条目
   mem govern --judge [n]          把候选交给模型裁决，产出决议文件（仍不写库）
   mem govern --apply <决议.json> --yes
                                   按模型裁决落地处置；先备份原状态，单批默认 8 条
+  mem govern --exact            精确重复（D4）直接落成 supersede 决议文件，不动库
   mem govern --undo <批次号> [--yes]
                                   按备份整批回放：archive 回原状态、supersede 清指针
   mem review [n]                  列最近 n 条，人工扫一眼
@@ -669,11 +670,37 @@ async function cmdGovern(args, flags) {
   };
   const json = pathFlag(flags.json, join(GOVERN_DIR, `report-${stamp}.json`));
   const md = pathFlag(flags.md, join(GOVERN_DIR, `report-${stamp}.md`));
+  // 父目录不存在时给一句人话，不要抛裸 ENOENT（--json /tmp/a/b.json 很容易踩）。
+  const ensureParent = (p) => {
+    try {
+      mkdirSync(dirname(p), { recursive: true });
+    } catch (e) {
+      throw new Error(`写不进 ${p}：${e?.message ?? e}`);
+    }
+  };
+  ensureParent(json);
+  ensureParent(md);
   writeFileSync(json, JSON.stringify(report, null, 2) + "\n");
   writeFileSync(md, renderMarkdown(report) + "\n");
 
   console.log(renderMarkdown(report));
   console.log(`\n报告：${md}\n明细：${json}`);
+
+  // D4 精确重复的落地入口：报告写着「可直接 supersede」，但之前没有任何命令能把它
+  // 变成决议文件。这里按「留日期新的、弃其余」生成 supersede 决议，不动库。
+  if (flags.exact) {
+    const dec = [];
+    for (const grp of report.rules.D4.items) {
+      for (const d of grp.drop) dec.push({ action: "supersede", id: d.id, keepId: grp.keep.id, reason: "精确重复：正文与已留条目完全相同" });
+    }
+    if (!dec.length) console.log("\n没有精确重复，不用处置。");
+    else {
+      const f = join(GOVERN_DIR, `decisions-exact-${stamp}.json`);
+      writeFileSync(f, JSON.stringify(dec, null, 2) + "\n");
+      console.log(`\n精确重复 ${dec.length} 条，决议：${f}`);
+      console.log(`落地（单批上限 8 条，多了要自己拆）：mem govern --apply ${f} --yes`);
+    }
+  }
 
   if (!flags.judge) return;
   // 裁决这一步同样不写库：产出的是决议文件，apply 是另一条命令。
