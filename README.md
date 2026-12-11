@@ -363,7 +363,7 @@ claude mcp add siyuan-mem -- npx -y -p siyuan-mem mem-mcp --to https://中心地
 
    单批上限为什么是 8 不是 50：实测 50 条 archive 一次调用，思源内核写到第 9 条退出重启（exit 0，非 Docker OOM，宿主机 1.9GB 内存）。上限管的是「一次调用」，业务批再大由脚本拆成多次调用。
 
-   「召回评测下降 >3% 自动回滚」这句以前写在这里，但从来没有实现——现在也没有。正确做法是落地后手动跑一遍 `eval/recall-pairs.json` 回放，掉了就 `mem govern --undo`。自动化留给每周巡检报告，不做自动改库。
+   自动路径（`mem govern --auto`，serve 每天跑一次，默认 `govern.auto.enabled=false`）自带召回守卫：落地前量一次 `eval/recall-pairs.json` 的正例命中率@5，落地后再量一次，掉超过 `govern.auto.recallDropPct`（默认 3 个百分点）就把**本轮所有批次**整批 `undo`，然后停手。没有评测集时守卫跳过并在日志里写明，不会拿编出来的分数做决定。
 
 条目级的「有没有人用」靠检索命中 sidecar（`~/.siyuan-mem/hits/<日期>.jsonl`）：一行一次检索，只记按排名排好的块 id。原来的 `memory.hit` 事件只到话题粒度，答不出「这一条从写完就没人用过」。评测查询（`silent`）不记，否则题库跑一遍会把零命中这个信号冲淡。
 
@@ -375,6 +375,8 @@ mem govern --judge 24           # 把候选交给模型裁决，产出决议文�
 mem govern --exact              # D4 精确重复直接生成 supersede 决议文件（按 8 条拆批）
 mem govern --apply 决议.json --yes   # 关掉 shadow 之后才谈得上落地
 mem govern --undo <批次号> --yes     # 按备份整批撤回（先不带 --yes 干跑）
+mem govern --undo '2026-12-11*' --yes  # 通配匹配多批，一次撤完
+mem govern --auto --dry              # 每日自动治理跑一轮（--dry 到决议为止）
 ```
 
 ### 回流：agent 读过库之后写的总结

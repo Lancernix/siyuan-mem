@@ -17,7 +17,8 @@ import { drop, pending, readSession } from "../core/inbox.mjs";
 import { searchEntries } from "../core/search.mjs";
 import { listTopics, listEntries } from "../core/browse.mjs";
 import { findDuplicates, pickPairs } from "../core/dups.mjs";
-import { buildReport, renderMarkdown, applyDecisions, undoBatch, candidatesOf, judgeCandidates, itemKey, loadJudged, appendJudged, GOVERN_DIR } from "../core/govern.mjs";
+import { buildReport, renderMarkdown, applyDecisions, undoBatch, undoBatches, candidatesOf, judgeCandidates, itemKey, loadJudged, appendJudged, GOVERN_DIR } from "../core/govern.mjs";
+import { runAutoGovern } from "../core/govern-auto.mjs";
 import { hitCounts } from "../core/hits.mjs";
 import { dirname, join } from "node:path";
 import { archiveEntries } from "../core/archive.mjs";
@@ -65,9 +66,11 @@ const USAGE = `mem —— 把 harness 会话变成思源笔记里的记忆条目
   mem govern --judge [n]          把候选交给模型裁决，产出决议文件（仍不写库）
   mem govern --apply <决议.json> --yes
                                   按模型裁决落地处置；先备份原状态，单批默认 8 条
-  mem govern --exact            精确重复（D4）直接落成 supersede 决议文件，不动库
-  mem govern --undo <批次号> [--yes]
+  mem govern --exact              精确重复（D4）落成 supersede 决议文件，不动库
+  mem govern --auto [--dry]       每日自动治理一轮：裁决 + 按批落地 + 召回守卫
+  mem govern --undo <批次号|通配符> [--yes]
                                   按备份整批回放：archive 回原状态、supersede 清指针
+                                  带 * ? 时匹配多批，例如 --undo '2026-12-11*'
   mem review [n]                  列最近 n 条，人工扫一眼
   mem show <块id> [--chars N]     回读这条结论对应的原文
   mem mcp [--to URL] [--token T]  起 MCP server（stdio），给 harness 调召回
@@ -608,6 +611,14 @@ async function cmdGovern(args, flags) {
     if (!ref) throw new Error("--undo 后面要给批次号（备份文件名里的那串时间戳，或 backup-xxx.json）");
     const { store } = make();
     const dry = !flags.yes;
+    // 带 * 或 ? 就是通配：把匹配到的每一批都回放，省得人一批批敲。
+    if (/[*?]/.test(ref)) {
+      const r = await undoBatches({ store, pattern: ref, dry });
+      console.log(`${dry ? "将撤销" : "已撤销"} ${r.batches.length} 批（匹配 ${r.pattern}）：改动 ${r.changed} 条、跳过 ${r.skipped} 条、失败 ${r.failed} 条`);
+      for (const b of r.batches) console.log(`  ${b.batchId}：改动 ${b.changed}，跳过 ${b.skipped}，失败 ${b.failed}`);
+      if (dry) console.log("这一步没写库。确认加 --yes。");
+      return;
+    }
     const r = await undoBatch({ store, batchId: ref, dry });
     console.log(`${dry ? "将撤销" : "已撤销"}批次 ${r.batchId}：改动 ${r.changed.length} 条、跳过 ${r.skipped.length} 条、失败 ${r.failed.length} 条`);
     for (const c of r.changed.slice(0, 20)) console.log(`  ${c.id} → ${c.to}`);
@@ -641,6 +652,19 @@ async function cmdGovern(args, flags) {
     for (const s of r.skipped.slice(0, 10)) console.log(`  跳过 ${s.id}：${s.why}`);
     for (const f of r.failed) console.log(`  失败 ${f.id}：${f.error}`);
     console.log(`想整体撤回：mem govern --undo ${r.batchId} --yes（先不带 --yes 是干跑）。`);
+    return;
+  }
+
+  if (flags.auto) {
+    if (!hasModel(cfg)) throw new Error("还没配模型：自动治理要调模型裁决");
+    const { store } = make();
+    const r = await runAutoGovern({ store, cfg, dry: Boolean(flags.dry), log: (m) => console.log("  " + m) });
+    console.log("");
+    console.log(`候选 ${r.candidates ?? 0}，裁决 ${r.judged ?? 0} 题，决议 ${r.decisions ?? 0} 条，落地 ${r.applied ?? 0} 条`);
+    if (r.file) console.log(`决议文件：${r.file}`);
+    if (r.shadow) console.log("影子模式：只出决议，没写库。关掉 govern.shadow 后同样的命令会落地。");
+    if (r.aborted) console.log(`召回下降 ${r.recallDropPct}% 超过阈值，本轮已整批撤回。`);
+    else if (r.recallDropPct != null) console.log(`召回 ${(r.recallBefore * 100).toFixed(1)}% → ${(r.recallAfter * 100).toFixed(1)}%`);
     return;
   }
 

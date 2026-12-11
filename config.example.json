@@ -9,5 +9,17 @@
     "provider": "deepseek",
     "apiKey": "",
     "name": "deepseek-v4-flash"
+  },
+  "govern": {
+    "auto": {
+      "enabled": false,
+      "hour": 4,
+      "maxPerRun": 24,
+      "maxCandidates": 40,
+      "recallSample": 0,
+      "recallDropPct": 3,
+      "evalPath": ""
+    },
+    "maxBatch": 8
   }
 }

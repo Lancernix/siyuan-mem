@@ -13,7 +13,7 @@
  * 处置复用产品里现成的两个原语：store.supersede（同一事实的旧版本）和
  * store.archive（判无价值，可整批 --undo）。这里不新建状态、不新建字段。
  */
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HOME_DIR } from "../util/config.mjs";
 import { hashOf } from "./store.mjs";
@@ -638,6 +638,60 @@ export async function applyDecisions({ store, decisions = [], cfg = {}, total = 
   }
   event("govern.apply", { batchId: id, done: done.length, failed: failed.length, skipped: skipped.length, conflicts: conflicts.length, backup: backupPath });
   return { batchId: id, backupPath, done, failed, skipped, conflicts, dropped: decisions.length - plan.length };
+}
+
+/**
+ * 列备份批次，可按通配符筛。
+ *
+ * `2026-12-11*` 这种写法是为了「把昨天那一整轮全撤回来」：一批一批敲短引用不现实，
+ * 而批次号本身就是时间戳，通配匹配是它最自然的用法。只认 `*` 和 `?`，不做完整 glob：
+ * 路径分隔符和字符组在这种场景里只会是误操作。
+ */
+export function globToRegExp(pattern) {
+  const escaped = String(pattern ?? "").replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  return new RegExp("^" + escaped.replace(/\*/g, ".*").replace(/\?/g, ".") + "$");
+}
+
+export function listBatches({ pattern, dir = GOVERN_DIR } = {}) {
+  if (!existsSync(dir)) return [];
+  const rows = readdirSync(dir)
+    .filter((f) => /^backup-.+\.json$/.test(f))
+    .map((f) => {
+      const path = join(dir, f);
+      let at = 0;
+      try {
+        at = statSync(path).mtimeMs;
+      } catch {
+        /* 拿不到时间就排最后 */
+      }
+      return { batchId: f.replace(/^backup-/, "").replace(/\.json$/, ""), path, at };
+    })
+    .sort((a, b) => a.at - b.at);
+  if (!pattern) return rows;
+  const re = globToRegExp(pattern);
+  return rows.filter((r) => re.test(r.batchId));
+}
+
+/**
+ * 按通配符整批回放（多批）。
+ *
+ * 单批 undo 只能一条条给批次号，昨天的落地散在十几个批次里，真要全撤就是场体力活。
+ * 这里只做「匹配 + 逐批调用 undoBatch」，语义和单批完全一致，批与批之间不合并：
+ * 哪批改不了（状态已变）就跳过并计数，不因为一批失败影响别的批。
+ */
+export async function undoBatches({ store, pattern, dry = false } = {}) {
+  if (!pattern) throw new Error("要给批次号或通配符（例如 2026-12-11*）");
+  const found = listBatches({ pattern });
+  if (!found.length) throw new Error(`没有匹配 ${pattern} 的批次备份`);
+  const out = { pattern, dry, batches: [], changed: 0, skipped: 0, failed: 0 };
+  for (const b of found) {
+    const r = await undoBatch({ store, batchId: b.batchId, dry });
+    out.batches.push({ batchId: b.batchId, changed: r.changed.length, skipped: r.skipped.length, failed: r.failed.length });
+    out.changed += r.changed.length;
+    out.skipped += r.skipped.length;
+    out.failed += r.failed.length;
+  }
+  return out;
 }
 
 /**

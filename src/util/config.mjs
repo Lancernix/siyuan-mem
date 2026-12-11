@@ -229,6 +229,26 @@ const DEFAULTS = {
     zeroHitDays: 90,
     /** 同话题高相似的阈值（对称 Dice）。 */
     minSimilarity: 0.55,
+    /**
+     * 每日自动治理。默认关——自动改库这件事，默认必须是「人没明确说要，就不动」。
+     * 打开后 serve 每天在 hour 点之后跑一轮：出报告 → 裁决 → 按批落地 → 量召回，
+     * 掉超过 recallDropPct 就把本轮所有批次整批撤回。
+     */
+    auto: {
+      enabled: false,
+      /** 几点之后可以跑（本地时间，0-23）。一天最多一次。 */
+      hour: 4,
+      /** 一轮最多处置多少条，仍受 maxBatch 与总库 5% 双重限制。 */
+      maxPerRun: 24,
+      /** 一轮最多拿多少候选去裁决。 */
+      maxCandidates: 40,
+      /** 召回守卫：拿 eval/recall-pairs.json 的前 N 题算命中率，0 = 全量。 */
+      recallSample: 0,
+      /** 命中率下降超过这个百分点就整轮回滚。 */
+      recallDropPct: 3,
+      /** 评测集路径，留空用 ~/.siyuan-mem/eval/recall-pairs.json。 */
+      evalPath: "",
+    },
     /** 单批处置上限，和占总量的比例一起取小。
      *  8 而不是 50：思源内核在连续属性写入下会崩（实测 50 条 archive 写到第 9 条
      *  退出重启）。这是「一次调用」的上限，不是「一批业务」的上限。 */

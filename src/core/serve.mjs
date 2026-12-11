@@ -26,7 +26,7 @@ import { hostname } from "node:os";
 import { existsSync } from "node:fs";
 import { HOME_DIR, ensureDirs, loadConfig, loadOffsets, offsetsOf, machineId, LOCK_PATH, LOG_PATH } from "../util/config.mjs";
 import { listSessions } from "../util/harness.mjs";
-import { enqueueLog, processQueue, assertModel } from "./jobs.mjs";
+import { enqueueLog, processQueue, assertModel, open } from "./jobs.mjs";
 import { event } from "../util/log.mjs";
 import { hasModel } from "../util/llm.mjs";
 import { checkDedupe } from "./selfcheck.mjs";
@@ -35,6 +35,7 @@ import { startUi } from "./ui.mjs";
 import { startIngest } from "./ingest.mjs";
 import { raise as raiseAlert, reconcile as reconcileAlerts } from "./alerts.mjs";
 import { pruneHits } from "./hits.mjs";
+import { dueAuto, markAutoRun, runAutoGovern } from "./govern-auto.mjs";
 
 export { LOCK_PATH, LOG_PATH };
 
@@ -466,6 +467,22 @@ export async function serve({ once = false, dry = false, useModel = true, interv
       }
     }
     let wait = gap;
+    // 每日自动治理：默认关（govern.auto.enabled），开了之后一天只跑一次，跑完记一天。
+    // 放在回合开始前：跑完治理再扫新会话，落地结果对当轮写入没有影响。
+    if (!once) {
+      try {
+        const d = dueAuto({ cfg });
+        if (d.due) {
+          log(`自动治理：开始（${d.day}）`);
+          const r = await beginRound("治理", () => runAutoGovern({ store: open().store, cfg, log: (m) => log("  " + m) }));
+          markAutoRun({ day: d.day, summary: { decisions: r.decisions ?? 0, applied: r.applied ?? 0, aborted: Boolean(r.aborted) } });
+          log(`自动治理：决议 ${r.decisions ?? 0}，落地 ${r.applied ?? 0}${r.aborted ? "（召回守卫已撤回）" : ""}`);
+        }
+      } catch (e) {
+        // 自动治理失败不该让采集停摆：记一笔，下一轮照常抓会话。
+        log(`自动治理失败：${String(e?.message ?? e).slice(0, 160)}`);
+      }
+    }
     try {
       heartbeat(roundNo);
       const r = await beginRound("定时", () => runRound({ dry, useModel, log }));
