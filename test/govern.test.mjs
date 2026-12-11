@@ -26,6 +26,8 @@ const {
   buildReport,
   renderMarkdown,
   applyDecisions,
+  undoBatch,
+  maskSecrets,
   GOVERN_DIR,
 } = await import("../src/core/govern.mjs");
 
@@ -222,7 +224,12 @@ function fakeStore() {
     calls,
     statusOf: async () => "current",
     supersede: async (id, keepId) => calls.push({ kind: "supersede", id, keepId }),
-    archive: async (ids, { reason } = {}) => calls.push({ kind: "archive", ids, reason }),
+    archive: async (ids, { reason } = {}) => {
+      calls.push({ kind: "archive", ids, reason });
+      return { changed: [...ids], skipped: [], missing: 0 };
+    },
+    restore: async (ids) => ({ changed: [...ids], skipped: [] }),
+    unsupersede: async (id, to) => calls.push({ kind: "unsupersede", id, to }),
   };
 }
 
@@ -266,4 +273,136 @@ test("落地：先备份原状态，再逐条处置，单条失败不拖整批",
   assert.equal(backup.items[0].priorStatus, "current");
   assert.equal(store.calls[0].kind, "archive");
   assert.equal(store.calls[0].reason, "对话残渣");
+});
+
+/* ---------- 审出来的缺陷，回归用 ---------- */
+
+test("B 组零命中会进裁决题面（之前只出现在报告里）", () => {
+  const report = {
+    similar: [],
+    zeroHit: [{ id: "z1", entity: "话题", date: "2026-01-01", text: "没人用过的条目", hits: 0, last: "" }],
+    rules: { D1: { items: [] }, D3: { items: [] } },
+  };
+  const items = candidatesOf(report, { limit: 10 });
+  assert.equal(items.length, 1);
+  assert.equal(items[0].rule, "B");
+  assert.equal(items[0].kind, "single");
+});
+
+test("候选里没有 zeroHit 字段时按空处理，不炸", () => {
+  const report = { similar: [], rules: { D1: { items: [] }, D3: { items: [] } } };
+  assert.deepEqual(candidatesOf(report, { limit: 5 }), []);
+});
+
+test("--min / --days 覆盖配置，报告头跟着变", () => {
+  const texts = ["端口 7787 是面板", "面板端口 7787 走 basic 认证", "召回排除 archived 状态"];
+  const entries = texts.map((text, i) => ({ id: `e${i}`, entity: "same", date: "2026-11-01", text }));
+  const loose = buildReport({ entries, per: new Map(), queries: 0, cfg: cfgOf({ minSimilarity: 0.99 }) });
+  assert.equal(loose.similar.length, 0);
+  const tight = buildReport({ entries, per: new Map(), queries: 0, cfg: cfgOf({ minSimilarity: 0.99 }), min: 0.2 });
+  assert.ok(tight.similar.length > 0);
+  assert.equal(tight.params.minSimilarity, 0.2);
+  // days 也要能改，且写进报告
+  const r2 = buildReport({ entries, per: new Map(), queries: 0, cfg: cfgOf(), days: 7 });
+  assert.equal(r2.params.days, 7);
+});
+
+test("相似对有上限：模板化正文不会把报告撑成平方级", () => {
+  const entries = Array.from({ length: 12 }, (_, i) => ({ id: `s${i}`, entity: "same", date: "2026-11-01", text: "同一条模板化的正文内容，讲的是同一件事，只是日期不同" }));
+  const capped = similarityPairs(entries, { min: 0.5, topK: 2, maxPairs: 5 });
+  assert.equal(capped.length, 5);
+  // 每个条目最多进 topK 对
+  const per = new Map();
+  for (const p of capped) {
+    per.set(p.drop.id, (per.get(p.drop.id) ?? 0) + 1);
+    per.set(p.keep.id, (per.get(p.keep.id) ?? 0) + 1);
+  }
+  assert.ok([...per.values()].every((n) => n <= 2));
+});
+
+test("处置配额按条目去重，不按提名次数相加", () => {
+  const text = "好的";
+  const entries = [
+    { id: "dup", entity: "same", date: "2026-11-01", text: "端口 7787 是面板端口，配置在 conf 里" },
+    { id: "dup2", entity: "same", date: "2026-11-02", text: "端口 7787 是面板端口，配置在 conf 里" },
+    { id: "x", entity: "same", date: "2026-11-03", text },
+  ];
+  const r = buildReport({ entries, per: new Map(), queries: 0, cfg: cfgOf(), min: 0.5 });
+  // dup 与 dup2 正文完全相同：D4 留 dup2、A 组留 dup，方向相反但只是同一对。
+  // 真正的处置只有「归档 x」这一条，配额不能算成 2 或 3。
+  assert.equal(r.disposals, 1);
+});
+
+test("D5 报告里正文要打码，密钥不能整串落盘", () => {
+  const secret = "sk-AbCdEf1234567890XyZ";
+  const entries = [{ id: "k1", entity: "配置", date: "2026-11-01", text: `密钥 token 是 ${secret}，别外传` }];
+  const r = buildReport({ entries, per: new Map(), queries: 0, cfg: cfgOf() });
+  assert.equal(r.rules.D5.items.length, 1);
+  assert.ok(!r.rules.D5.items[0].text.includes(secret));
+  assert.ok(r.rules.D5.items[0].text.includes("sk-***"));
+  assert.equal(maskSecrets(`a ${secret} b`), "a sk-*** b");
+});
+
+test("块不存在时记为失败，不冒充已处置", async () => {
+  const store = fakeStore();
+  store.statusOf = async () => "";
+  const r = await applyDecisions({ store, decisions: [{ id: "gone", action: "archive" }], cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-missing" });
+  assert.equal(r.done.length, 0);
+  assert.equal(r.failed.length, 1);
+  assert.match(r.failed[0].error, /块不存在/);
+  assert.equal(store.calls.length, 0);
+});
+
+test("同批 archive(B) + supersede(A→B) 先消解冲突，不留指向归档块的指针", async () => {
+  const store = fakeStore();
+  const decisions = [
+    { id: "b", action: "archive", reason: "判无价值" },
+    { id: "a", action: "supersede", keepId: "b" },
+    { id: "c", action: "supersede", keepId: "a" },
+  ];
+  const r = await applyDecisions({ store, decisions, cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-conflict" });
+  assert.equal(r.conflicts.length, 1);
+  assert.match(r.conflicts[0].why, /同批被归档/);
+  // 只执行了 archive(b) 和 supersede(c→a)
+  assert.deepEqual(store.calls.map((c) => `${c.kind}:${c.id ?? c.ids?.[0]}`).sort(), ["archive:b", "supersede:c"]);
+});
+
+test("同批同一 id 出现两次只执行一次", async () => {
+  const store = fakeStore();
+  const decisions = [
+    { id: "a", action: "archive", reason: "第一次" },
+    { id: "a", action: "archive", reason: "第二次" },
+  ];
+  const r = await applyDecisions({ store, decisions, cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-dup" });
+  assert.equal(r.done.length, 1);
+  assert.equal(r.conflicts.length, 1);
+  assert.equal(store.calls.length, 1);
+});
+
+test("undo 按备份整批回放：archive 走 restore，supersede 走 unsupersede", async () => {
+  const store = fakeStore();
+  const decisions = [
+    { id: "a", action: "archive", reason: "对话残渣" },
+    { id: "b", action: "supersede", keepId: "keep" },
+  ];
+  const applied = await applyDecisions({ store, decisions, cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-undo" });
+  assert.equal(applied.done.length, 2);
+  // 模拟写完之后的真实状态
+  store.statusOf = async (id) => (id === "a" ? "archived" : "superseded");
+  const dry = await undoBatch({ store, batchId: applied.batchId, dry: true });
+  assert.equal(dry.changed.length, 2);
+  assert.equal(store.calls.length, 2);
+  const r = await undoBatch({ store, batchId: applied.batchId });
+  assert.deepEqual(r.changed.map((c) => c.id).sort(), ["a", "b"]);
+  assert.ok(store.calls.some((c) => c.kind === "unsupersede" && c.id === "b" && c.to === "current"));
+  assert.equal(r.skipped.length, 0);
+});
+
+test("undo 遇到已经不是原状态的就跳过，不硬改", async () => {
+  const store = fakeStore();
+  await applyDecisions({ store, decisions: [{ id: "a", action: "archive" }], cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-undo2" });
+  store.statusOf = async () => "current";
+  const r = await undoBatch({ store, batchId: "t-undo2" });
+  assert.equal(r.changed.length, 0);
+  assert.equal(r.skipped.length, 1);
 });

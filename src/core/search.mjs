@@ -517,11 +517,14 @@ export async function searchEntries(opts = {}) {
 
   // 记一次命中，按话题去重。这是「这条记忆还活着」的唯一真实信号。
   // silent 给评测用：几百条查询全记成 hit 的话，这个信号就被评测自己灌满了。
+  // govern.enabled=false 是 kill switch：配置注释写的是「命中不记」，那就连
+  // sidecar 一起停——不然关掉治理之后还在持续写 hits 目录，等于没关。
   try {
-    const topics = opts.silent ? [] : [...new Set(hits.map((h) => h.entity).filter(Boolean))];
+    const governOn = (cfg.govern ?? {}).enabled !== false;
+    const topics = opts.silent || !governOn ? [] : [...new Set(hits.map((h) => h.entity).filter(Boolean))];
     // 条件是 hits.length 不是 topics.length：没打 entity 的条目命中也要计数，
     // 否则「召回被用过几次」会偏低。
-    if (hits.length && !opts.silent) {
+    if (hits.length && !opts.silent && governOn) {
       event("memory.hit", {
         q: String(opts.q ?? "").slice(0, 60),
         topics,

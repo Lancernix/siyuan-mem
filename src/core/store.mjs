@@ -611,6 +611,21 @@ export class Store {
   }
 
   /**
+   * 撤销取代：把状态改回备份里的 priorStatus，并清掉取代指针。
+   *
+   * supersede 当初不写 priorStatus，所以这里必须由调用方把「原来是什么」传进来
+   * （治理的批次备份里存着）。不传就退回 current——比留在 superseded 安全：
+   * 召回得到错的知识，比召回不到更糟。
+   */
+  async unsupersede(id, to = "current") {
+    await this.#sy.setBlockAttrs(id, {
+      [ATTR.status]: to || "current",
+      [ATTR.supersededBy]: "",
+      [ATTR.supersededAt]: "",
+    });
+  }
+
+  /**
    * 短引用 → 块 id。
    *
    * 检索结果里只带块 id 的末 7 位：模型要能点名某一条，但不该为此背 22 个字符。

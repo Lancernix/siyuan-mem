@@ -17,7 +17,7 @@ import { drop, pending, readSession } from "../core/inbox.mjs";
 import { searchEntries } from "../core/search.mjs";
 import { listTopics, listEntries } from "../core/browse.mjs";
 import { findDuplicates, pickPairs } from "../core/dups.mjs";
-import { buildReport, renderMarkdown, applyDecisions, candidatesOf, judgeCandidates, itemKey, loadJudged, appendJudged, GOVERN_DIR } from "../core/govern.mjs";
+import { buildReport, renderMarkdown, applyDecisions, undoBatch, candidatesOf, judgeCandidates, itemKey, loadJudged, appendJudged, GOVERN_DIR } from "../core/govern.mjs";
 import { hitCounts } from "../core/hits.mjs";
 import { join } from "node:path";
 import { archiveEntries } from "../core/archive.mjs";
@@ -64,7 +64,9 @@ const USAGE = `mem —— 把 harness 会话变成思源笔记里的记忆条目
                                   （--limit --min --days；报告落到 ~/.siyuan-mem/govern/）
   mem govern --judge [n]          把候选交给模型裁决，产出决议文件（仍不写库）
   mem govern --apply <决议.json> --yes
-                                  按模型裁决落地处置；先备份原状态，单批有上限
+                                  按模型裁决落地处置；先备份原状态，单批默认 8 条
+  mem govern --undo <批次号> [--yes]
+                                  按备份整批回放：archive 回原状态、supersede 清指针
   mem review [n]                  列最近 n 条，人工扫一眼
   mem show <块id> [--chars N]     回读这条结论对应的原文
   mem mcp [--to URL] [--token T]  起 MCP server（stdio），给 harness 调召回
@@ -596,7 +598,24 @@ async function cmdReview(args) {
 async function cmdGovern(args, flags) {
   const cfg = loadConfig();
   const g = cfg.govern ?? {};
-  if (g.enabled === false) throw new Error("govern.enabled=false：治理已停，先改配置再跑");
+  // kill switch 关的是「新的治理动作」；撤销是刹车，不能跟着一起被关掉。
+  if (g.enabled === false && !flags.undo) throw new Error("govern.enabled=false：治理已停，先改配置再跑");
+
+  // 撤销要先判：--undo 吃的是批次号（位置参数），不吃决议文件。
+  if (flags.undo) {
+    const ref = typeof flags.undo === "string" ? flags.undo : args[0];
+    if (!ref) throw new Error("--undo 后面要给批次号（备份文件名里的那串时间戳，或 backup-xxx.json）");
+    const { store } = make();
+    const dry = !flags.yes;
+    const r = await undoBatch({ store, batchId: ref, dry });
+    console.log(`${dry ? "将撤销" : "已撤销"}批次 ${r.batchId}：改动 ${r.changed.length} 条、跳过 ${r.skipped.length} 条、失败 ${r.failed.length} 条`);
+    for (const c of r.changed.slice(0, 20)) console.log(`  ${c.id} → ${c.to}`);
+    if (r.changed.length > 20) console.log(`  …还有 ${r.changed.length - 20} 条`);
+    for (const s of r.skipped.slice(0, 10)) console.log(`  跳过 ${s.id}：${s.why}`);
+    for (const f of r.failed) console.log(`  失败 ${f.id}：${f.error}`);
+    if (dry) console.log("这一步没写库。确认加 --yes。");
+    return;
+  }
 
   if (flags.apply) {
     const file = typeof flags.apply === "string" ? flags.apply : "";
@@ -613,22 +632,43 @@ async function cmdGovern(args, flags) {
     const { store } = make();
     const total = (await store.listCurrent(5000)).length;
     const r = await applyDecisions({ store, decisions, cfg, total });
-    console.log(`已处置 ${r.done.length} 条，失败 ${r.failed.length} 条。备份：${r.backupPath}`);
+    console.log(`已处置 ${r.done.length} 条，跳过 ${r.skipped.length} 条，失败 ${r.failed.length} 条。备份：${r.backupPath}`);
+    if (r.conflicts.length) {
+      console.log(`批内冲突先消解了 ${r.conflicts.length} 条（没执行）：`);
+      for (const c of r.conflicts.slice(0, 10)) console.log(`  ${c.id || "?"}：${c.why}`);
+    }
+    for (const s of r.skipped.slice(0, 10)) console.log(`  跳过 ${s.id}：${s.why}`);
     for (const f of r.failed) console.log(`  失败 ${f.id}：${f.error}`);
-    console.log("撤销：superseded 改回属性即可；archive 用 mem forget --undo <短引用…>（整批恢复）。");
+    console.log(`想整体撤回：mem govern --undo ${r.batchId} --yes（先不带 --yes 是干跑）。`);
     return;
   }
 
   const { store } = open();
   const limit = Number(flags.limit) || 5000;
   const entries = await store.listCurrent(limit);
-  const { queries, per } = hitCounts({ days: Number(g.zeroHitDays ?? 90) });
-  const report = buildReport({ entries, per, queries, cfg });
+  // --days / --min 要能覆盖配置：之前 cmdGovern 根本不读这两个 flag，报告头永远
+  // 显示配置里的值，人以为调了参其实是错觉。
+  const days = Number(flags.days ?? g.zeroHitDays ?? 90);
+  const minSim = flags.min == null ? undefined : Number(flags.min);
+  if (minSim != null && !(minSim > 0 && minSim <= 1)) throw new Error(`--min 要在 0 到 1 之间，收到 ${flags.min}`);
+  const { queries, per } = hitCounts({ days });
+  const report = buildReport({ entries, per, queries, cfg, min: minSim, days });
 
   const stamp = report.generatedAt.replace(/[:.]/g, "-").slice(0, 19);
   mkdirSync(GOVERN_DIR, { recursive: true, mode: 0o700 });
-  const json = flags.json ?? join(GOVERN_DIR, `report-${stamp}.json`);
-  const md = flags.md ?? join(GOVERN_DIR, `report-${stamp}.md`);
+  // `--json` / `--md` 在 search 那边是布尔开关（搜完打印 JSON），所以不能放进
+  // args 的 VALUED 表——放进去会把 `mem search --json 关键词` 的关键词吃掉。
+  // 这里退一步：值走 `--json=路径`，或者 `--json 路径` 时从位置参数里捡第一个。
+  const pathFlag = (v, fallback) => {
+    if (typeof v === "string") return v;
+    if (v === true) {
+      const pos = args.find((a) => a && !String(a).startsWith("--"));
+      if (pos) return pos;
+    }
+    return fallback;
+  };
+  const json = pathFlag(flags.json, join(GOVERN_DIR, `report-${stamp}.json`));
+  const md = pathFlag(flags.md, join(GOVERN_DIR, `report-${stamp}.md`));
   writeFileSync(json, JSON.stringify(report, null, 2) + "\n");
   writeFileSync(md, renderMarkdown(report) + "\n");
 

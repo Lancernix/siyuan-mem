@@ -87,6 +87,17 @@ export function secretWhy(text) {
   return "";
 }
 
+/**
+ * 报告里的正文打码。
+ *
+ * D5 的定位是「只告警」，但 nominate 会把正文前 100 字原样塞进报告，而报告是要
+ * 给人看、还可能被转发的文件——完整 sk-/mp- 长串一旦落盘就等于又泄露一次。
+ * 打码只针对密钥形状的长串，正常正文不动。
+ */
+export function maskSecrets(text) {
+  return String(text ?? "").replace(SECRET, (m) => `${m.slice(0, 3)}***`);
+}
+
 /* ---------- 候选召起 ---------- */
 
 /** 精确重复：同一段正文的 hash 相同。这条可以直接走 supersede，不需要模型。 */
@@ -116,6 +127,10 @@ export function exactDuplicates(entries) {
  * 比较前先把话题名从正文里摘掉。不摘的话「DSH 的 MCP 靠…」和「DSH 的 MCP 工具
  * 是启动时全量加载」会共用话题名那一串二元组，2108 条实测能凑出 94 对 0.55 以上，
  * 绝大多数是同一个话题的两件不同的事——同一话题不等于同一事实。
+ *
+ * 输出有上限：2100 条模板化条目实测能凑出 44 万对、200MB JSON，报告和裁决题面
+ * 都会被撑爆。所以按相似度排序后做贪心收敛——每个条目最多进 topK 对，全局最多
+ * maxPairs 对。裁决只需要「这条和它最像的那几条」。
  */
 const MIN_LEN = 6;
 
@@ -126,12 +141,12 @@ export function simTextOf(text, entity) {
   return body;
 }
 
-export function similarityPairs(entries, { min = 0.55, crossEntity = false } = {}) {
+export function similarityPairs(entries, { min = 0.55, crossEntity = false, topK = 3, maxPairs = 2000 } = {}) {
   const items = entries
     .map((e) => ({ ...e, body: simTextOf(e.text, e.entity) }))
     .filter((e) => e.body.length >= MIN_LEN)
     .map((e) => ({ ...e, bg: bigrams(e.body) }));
-  const pairs = [];
+  const all = [];
   for (let i = 0; i < items.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
       const a = items[i];
@@ -144,10 +159,24 @@ export function similarityPairs(entries, { min = 0.55, crossEntity = false } = {
       // 留正文长的那个当默认建议：同一件事写两遍，长的那份信息更全。
       const keep = a.text.length >= b.text.length ? a : b;
       const drop = keep === a ? b : a;
-      pairs.push({ keep: { id: keep.id, text: keep.text, date: keep.date }, drop: { id: drop.id, text: drop.text, date: drop.date }, entity: a.entity, sim: Number(dice.toFixed(3)) });
+      all.push({ keep: { id: keep.id, text: keep.text, date: keep.date }, drop: { id: drop.id, text: drop.text, date: drop.date }, entity: a.entity, sim: Number(dice.toFixed(3)) });
     }
   }
-  return pairs.sort((x, y) => y.sim - x.sim);
+  all.sort((x, y) => y.sim - x.sim);
+  // 贪心：先吃相似度最高的，每个条目最多 topK 对，总量到 maxPairs 就停。
+  // 不做这层收敛时，模板化正文会让报告体积随条目数平方增长。
+  const used = new Map();
+  const pairs = [];
+  for (const p of all) {
+    if (pairs.length >= maxPairs) break;
+    const a = used.get(p.drop.id) ?? 0;
+    const b = used.get(p.keep.id) ?? 0;
+    if (a >= topK || b >= topK) continue;
+    used.set(p.drop.id, a + 1);
+    used.set(p.keep.id, b + 1);
+    pairs.push(p);
+  }
+  return pairs;
 }
 
 /**
@@ -191,12 +220,17 @@ export function zeroHitCandidates(entries, per, { days = 90, minSameEntity = 3, 
  * entries 必须是 current（listCurrent 的输出）：superseded / archived 已经是处置
  * 结果，再提名一遍就成了循环处置。
  */
-export function buildReport({ entries = [], per = new Map(), queries = 0, cfg = {}, now = Date.now() } = {}) {
+export function buildReport({ entries = [], per = new Map(), queries = 0, cfg = {}, now = Date.now(), min, days: daysOverride, topK, maxPairs } = {}) {
   const g = cfg.govern ?? {};
-  const days = Number(g.zeroHitDays ?? 90);
-  const minSim = Number(g.minSimilarity ?? 0.55);
+  // 命令行 --days / --min 要能覆盖配置：README 写了「不带就用配置里的默认」，
+  // 之前只读 cfg，于是 `--min 0.1` 静默无效——报告头写着 0.55，人会以为参数坏了。
+  const days = Number(daysOverride ?? g.zeroHitDays ?? 90);
+  const minSim = Number(min ?? g.minSimilarity ?? 0.55);
 
-  const nominate = (why, e) => ({ id: e.id, entity: e.entity ?? "", date: e.date ?? "", why, text: String(e.text ?? "").slice(0, 100) });
+  const nominate = (why, e, { mask = false } = {}) => {
+    const text = String(e.text ?? "").slice(0, 100);
+    return { id: e.id, entity: e.entity ?? "", date: e.date ?? "", why, text: mask ? maskSecrets(text) : text };
+  };
 
   const d1 = [];
   const d2 = new Map();
@@ -215,8 +249,9 @@ export function buildReport({ entries = [], per = new Map(), queries = 0, cfg = 
     }
     const r3 = processNoiseWhy(e.text);
     if (r3) d3.push(nominate(r3, e));
+    // D5 只告警，但报告文件会被保存和转发：正文里的密钥一律打码再入报告。
     const r5 = secretWhy(e.text);
-    if (r5) d5.push(nominate(r5, e));
+    if (r5) d5.push(nominate(r5, e, { mask: true }));
   }
 
   const exact = exactDuplicates(entries).map((x) => ({
@@ -224,13 +259,32 @@ export function buildReport({ entries = [], per = new Map(), queries = 0, cfg = 
     drop: x.drop.map((d) => ({ id: d.id, text: String(d.text ?? "").slice(0, 100) })),
   }));
 
-  const similar = similarityPairs(entries, { min: minSim });
+  const similar = similarityPairs(entries, { min: minSim, topK, maxPairs });
   // B 组要有足够长的命中历史才有意义：只查过一两次时，2100 条里 1900 条「零命中」
   // 是必然的，按它处置等于把库清空。门槛按查询次数算，不按天数——闲置几周的机器
   // 天数够了但一次没查过，同样不该开这一组。
   const minQueries = Number(g.minQueriesForZeroHit ?? 200);
   const zeroOk = queries >= minQueries;
   const zero = zeroOk ? zeroHitCandidates(entries, per, { days, now }) : [];
+
+  // 处置配额按「真正会被处理掉的条目数」算，不按决议条数算：
+  //  - 一条条目可能被 D1 和 A 组同时提名；
+  //  - 同一对既可能进 D4（正文完全相同）又进 A 组，两边给的 keep/drop 方向还可能相反。
+  // 直接相加会算出「占存量 21000%」这种数。规则：作为 keep 出现过的 id 不算被处置，
+  // 剩下的 drop 加单条提名才是配额。
+  const keepIds = new Set();
+  for (const grp of exact) keepIds.add(grp.keep.id);
+  for (const p of similar) keepIds.add(p.keep.id);
+  const dropIds = new Set();
+  for (const grp of exact) for (const d of grp.drop) dropIds.add(d.id);
+  for (const p of similar) dropIds.add(p.drop.id);
+  for (const d of dropIds) if (keepIds.has(d)) dropIds.delete(d);
+  const singles = new Set();
+  for (const it of d1) singles.add(it.id);
+  for (const it of d3) singles.add(it.id);
+  for (const z of zero) singles.add(z.id);
+  for (const id of singles) dropIds.add(id);
+  const involved = dropIds;
 
   return {
     generatedAt: new Date(now).toISOString(),
@@ -246,8 +300,8 @@ export function buildReport({ entries = [], per = new Map(), queries = 0, cfg = 
     },
     similar,
     zeroHit: zero,
-    // 候选总量：D2 是实体修复、D5 只告警，都不算进处置配额。
-    disposals: d1.length + d3.length + exact.length + similar.length + zero.length,
+    // 候选总量：D2 是实体修复、D5 只告警，都不算进处置配额；同一 ID 只算一次。
+    disposals: involved.size,
   };
 }
 
@@ -374,6 +428,10 @@ export function candidatesOf(report, { limit = 12 } = {}) {
   }
   for (const it of report.rules.D1.items) out.push({ kind: "single", rule: "D1", id: it.id, entity: it.entity, text: it.text });
   for (const it of report.rules.D3.items) out.push({ kind: "single", rule: "D3", id: it.id, entity: it.entity, text: it.text });
+  // B 组（零命中）之前只出现在报告里、从不进题面：renderMarkdown 和 README 都写
+  // 「D1 / D3 / A / B 交模型裁决」，实际 candidatesOf 只拼了 A / D1 / D3，B 组
+  // 的门槛和候选白算了。补在这里，门槛（queries >= minQueries）仍由 buildReport 把关。
+  for (const it of Array.isArray(report.zeroHit) ? report.zeroHit : []) out.push({ kind: "single", rule: "B", id: it.id, entity: it.entity, text: String(it.text ?? ""), hits: it.hits, last: it.last });
   return out.slice(0, Math.max(0, Number(limit) || 12));
 }
 
@@ -463,10 +521,46 @@ export async function applyDecisions({ store, decisions = [], cfg = {}, total = 
   if (g.enabled === false) throw new Error("govern.enabled=false：治理全链路已停");
   if (g.shadow !== false) throw new Error("影子模式还没关（govern.shadow=true），只出报告不写库");
 
-  const maxBatch = Number(g.maxBatch ?? 50);
+  // 默认 8 而不是 50：思源内核在这类顺序属性写入下会崩（实测 50 条 archive 写到
+  // 第 9 条退出重启）。上限是给「一次调用」用的，不是给「一批业务」用的——业务批
+  // 再大也该由脚本拆成多次调用，每批之间留出喘息。
+  const maxBatch = Number(g.maxBatch ?? 8);
   const maxRatio = Number(g.maxRatio ?? 0.05);
   const cap = Math.min(maxBatch, Math.max(1, Math.floor(total * maxRatio)));
-  if (decisions.length > cap) throw new Error(`这批 ${decisions.length} 条超过上限 ${cap} 条（maxBatch=${maxBatch}，maxRatio=${maxRatio}）`);
+
+  // 同批冲突先在内存里消解，再走三道门。顺序敏感是真实事故形态：一批里既有
+  // archive(B) 又有 supersede(A→B) 时，结果取决于数组顺序，可能留下一条指向
+  // 已归档块的取代指针。规则：archive 优先，指向它的 supersede 整条丢掉；同一
+  // id 出现两次只留第一条。
+  const archived = new Set(decisions.filter((d) => d.action === "archive").map((d) => d.id));
+  const seen = new Set();
+  const plan = [];
+  const conflicts = [];
+  for (const d of decisions) {
+    if (!d?.id) {
+      conflicts.push({ id: "", why: "缺 id" });
+      continue;
+    }
+    if (seen.has(d.id)) {
+      conflicts.push({ id: d.id, why: "同批重复出现，只保留第一条" });
+      continue;
+    }
+    if (d.action === "supersede" && archived.has(d.keepId)) {
+      conflicts.push({ id: d.id, why: `取代目标 ${d.keepId} 同批被归档，跳过这条 supersede` });
+      continue;
+    }
+    if (d.action === "archive" && archived.size && archived.has(d.id)) {
+      /* 归档自己不算冲突，继续 */
+    }
+    if (d.action !== "supersede" && d.action !== "archive") {
+      conflicts.push({ id: d.id, why: `不认识的处置动作 ${d.action}` });
+      continue;
+    }
+    seen.add(d.id);
+    plan.push(d);
+  }
+
+  if (plan.length > cap) throw new Error(`这批 ${plan.length} 条超过上限 ${cap} 条（maxBatch=${maxBatch}，maxRatio=${maxRatio}）`);
 
   const id = batchId ?? new Date(now).toISOString().replace(/[:.]/g, "-");
   mkdirSync(GOVERN_DIR, { recursive: true, mode: 0o700 });
@@ -474,31 +568,93 @@ export async function applyDecisions({ store, decisions = [], cfg = {}, total = 
   // 先备份再动。备份要带上正文摘要和当时的状态：撤销的时候需要知道「原来是
   // current 还是 superseded」，restore 的语义就是回到归档前，不是一律回 current。
   const items = [];
-  for (const d of decisions) {
+  for (const d of plan) {
     let prior = "";
     try {
       prior = await store.statusOf(d.id);
     } catch {
       /* 查不到状态也继续：备份里留空，撤销时按 current 处理 */
     }
-    items.push({ ...d, priorStatus: prior || "current" });
+    items.push({ ...d, priorStatus: prior || "current", missing: !prior });
   }
   const backupPath = join(GOVERN_DIR, `backup-${id}.json`);
   writeFileSync(backupPath, JSON.stringify({ batchId: id, at: new Date(now).toISOString(), items }, null, 2) + "\n", { mode: 0o600 });
 
   const done = [];
   const failed = [];
+  const skipped = [];
   for (const d of items) {
     try {
-      if (d.action === "supersede") await store.supersede(d.id, d.keepId ?? "");
-      else if (d.action === "archive") await store.archive([d.id], { reason: d.reason ?? "治理：判无价值" });
-      else throw new Error(`不认识的处置动作 ${d.action}`);
-      done.push(d);
+      if (d.missing) {
+        // statusOf 查不到块 = 块被手删或 id 打错。不能算进「已处置」。
+        failed.push({ id: d.id, error: "块不存在（statusOf 查不到）" });
+      } else if (d.action === "supersede") {
+        await store.supersede(d.id, d.keepId ?? "");
+        // 不在写完立刻回读：思源的 SQL 索引有 3 秒左右的延迟，回读会把成功读成
+        // 失败。存在性在备份阶段已经查过一次，这里只认「写调用没抛异常」。
+        done.push(d);
+      } else {
+        const r = await store.archive([d.id], { reason: d.reason ?? "治理：判无价值" });
+        if ((r?.changed ?? []).length) done.push(d);
+        else if ((r?.skipped ?? []).length) skipped.push({ id: d.id, why: "已经是归档状态" });
+        else failed.push({ id: d.id, error: "块不存在（missing）" });
+      }
     } catch (e) {
       // 单条失败不拖整批：块被手删、属性写一半都会发生，剩下的照常处理。
       failed.push({ id: d.id, error: String(e?.message ?? e) });
     }
   }
-  event("govern.apply", { batchId: id, done: done.length, failed: failed.length, backup: backupPath });
-  return { batchId: id, backupPath, done, failed };
+  event("govern.apply", { batchId: id, done: done.length, failed: failed.length, skipped: skipped.length, conflicts: conflicts.length, backup: backupPath });
+  return { batchId: id, backupPath, done, failed, skipped, conflicts, dropped: decisions.length - plan.length };
+}
+
+/**
+ * 按批次号回放备份：archive 走 restore（回到归档前的状态），supersede 把状态和
+ * 取代指针一起写回去。
+ *
+ * 之前只有备份、没有回放命令——archive 还能 `mem forget --undo` 逐条给短引用，
+ * supersede 就只能手改块属性。64 条 supersede 落下去之后没有工具能整体撤回，
+ * 这在真实库里是不能接受的。
+ */
+export async function undoBatch({ store, batchId, dry = false, now = Date.now() }) {
+  const key = String(batchId ?? "").trim().replace(/^backup-/, "").replace(/\.json$/, "");
+  if (!key) throw new Error("要给批次号（govern --undo 后面跟 batchId 或备份文件名）");
+  const path = join(GOVERN_DIR, `backup-${key}.json`);
+  if (!existsSync(path)) throw new Error(`找不到备份：${path}`);
+  const bak = JSON.parse(readFileSync(path, "utf8"));
+  const items = Array.isArray(bak?.items) ? bak.items : [];
+  if (!items.length) throw new Error(`备份里没有条目：${path}`);
+
+  const changed = [];
+  const skipped = [];
+  const failed = [];
+  for (const it of items) {
+    try {
+      const cur = await store.statusOf(it.id).catch(() => "");
+      if (it.action === "archive") {
+        if (cur !== "archived") {
+          skipped.push({ id: it.id, why: `当前是 ${cur || "未知"}，不是归档状态` });
+          continue;
+        }
+        if (dry) { changed.push({ id: it.id, to: it.priorStatus || "current" }); continue; }
+        const r = await store.restore([it.id]);
+        if ((r?.changed ?? []).length) changed.push({ id: it.id, to: it.priorStatus || "current" });
+        else failed.push({ id: it.id, error: "restore 没有改动" });
+      } else if (it.action === "supersede") {
+        if (cur !== "superseded") {
+          skipped.push({ id: it.id, why: `当前是 ${cur || "未知"}，不是 superseded 状态` });
+          continue;
+        }
+        if (dry) { changed.push({ id: it.id, to: it.priorStatus || "current" }); continue; }
+        await store.unsupersede(it.id, it.priorStatus || "current");
+        changed.push({ id: it.id, to: it.priorStatus || "current" });
+      } else {
+        skipped.push({ id: it.id, why: `不认识的处置动作 ${it.action}` });
+      }
+    } catch (e) {
+      failed.push({ id: it.id, error: String(e?.message ?? e) });
+    }
+  }
+  if (!dry) event("govern.undo", { batchId: key, changed: changed.length, skipped: skipped.length, failed: failed.length });
+  return { batchId: key, path, at: new Date(now).toISOString(), dry, changed, skipped, failed };
 }

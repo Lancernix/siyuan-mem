@@ -34,6 +34,7 @@ import { SiYuan, resolveNotebookId } from "../util/siyuan.mjs";
 import { startUi } from "./ui.mjs";
 import { startIngest } from "./ingest.mjs";
 import { raise as raiseAlert, reconcile as reconcileAlerts } from "./alerts.mjs";
+import { pruneHits } from "./hits.mjs";
 
 export { LOCK_PATH, LOG_PATH };
 
@@ -454,6 +455,16 @@ export async function serve({ once = false, dry = false, useModel = true, interv
     // 每 N 轮再探一次：跑着跑着坏掉（换了模型、网关策略变了）也能抓到。
     // 用 (roundNo-1) % N：写成 `% N === 1` 的话，N=1 时永远不成立，等于关掉了。
     if (selfCheckOn && roundNo > 1 && (roundNo - 1) % everyRounds === 0) await runSelfCheck(`round-${roundNo}`);
+    // hits sidecar 保留 180 天：pruneHits 之前定义了却没人调用，目录只会一直长。
+    // 启动时清一次，之后每 144 轮（10 分钟一轮≈一天）清一次；失败不影响本轮。
+    if (roundNo === 1 || roundNo % 144 === 0) {
+      try {
+        const gone = pruneHits();
+        if (gone) log(`  · 清掉 ${gone} 个过期的命中记录文件`);
+      } catch {
+        /* 清理失败不该拖住服务 */
+      }
+    }
     let wait = gap;
     try {
       heartbeat(roundNo);
