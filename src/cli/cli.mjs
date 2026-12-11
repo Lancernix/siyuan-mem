@@ -640,13 +640,17 @@ async function cmdGovern(args, flags) {
   if (!hasModel(cfg)) throw new Error("还没配模型：先 mem model use <provider>，judge 要调它");
   // 判过的题跳过：一题一次调用，跑全量要十几分钟，中途断了不该从头再花一遍。
   const judged = loadJudged();
-  const all = candidatesOf(report, { limit: flags.judge === true ? 12 : Number(flags.judge) || 12 });
-  const items = all.filter((it) => !judged.has(itemKey(it)));
+  const want = flags.judge === true ? 12 : Number(flags.judge) || 12;
+  const all = candidatesOf(report, { limit: 1000 });
+  // 先剔已判再截断：--judge 24 的意思是「再判 24 题」，不是「只从头部 24 题里挑」。
+  // 按后者算，第二遍跑只会剩下头部漏掉的那一两题，进度永远推不动。
+  const fresh = all.filter((it) => !judged.has(itemKey(it)));
+  const items = fresh.slice(0, want);
   if (!items.length) {
     console.log(`\n没有要裁决的候选（${all.length} 题都判过了，结果在 ${join(GOVERN_DIR, "judged.jsonl")}）。`);
     return;
   }
-  console.log(`\n候选 ${all.length} 题，新判 ${items.length} 题（跳过已判 ${all.length - items.length}）…`);
+  console.log(`\n候选 ${all.length} 题，已判 ${all.length - fresh.length}，这次判 ${items.length} 题（剩 ${fresh.length - items.length} 未判）…`);
   const r = await judgeCandidates({ cfg, items });
   appendJudged(r.verdicts.map((v) => ({ key: v.key, action: v.action, verdict: v.verdict ?? "" })));
   const verdicts = r.verdicts.filter((v) => v.action !== "none");
