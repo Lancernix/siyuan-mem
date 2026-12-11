@@ -13,7 +13,7 @@
  * 处置复用产品里现成的两个原语：store.supersede（同一事实的旧版本）和
  * store.archive（判无价值，可整批 --undo）。这里不新建状态、不新建字段。
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { HOME_DIR } from "../util/config.mjs";
 import { hashOf } from "./store.mjs";
@@ -225,15 +225,18 @@ export function buildReport({ entries = [], per = new Map(), queries = 0, cfg = 
   }));
 
   const similar = similarityPairs(entries, { min: minSim });
-  // 没有命中历史时 B 组不跑：那时「零命中」等于「全都零命中」，跑出来是 1900 多条
-  // 的假候选，只会把真正的线索淹掉。等 sidecar 攒够窗口再开这一组。
-  const zero = queries ? zeroHitCandidates(entries, per, { days, now }) : [];
+  // B 组要有足够长的命中历史才有意义：只查过一两次时，2100 条里 1900 条「零命中」
+  // 是必然的，按它处置等于把库清空。门槛按查询次数算，不按天数——闲置几周的机器
+  // 天数够了但一次没查过，同样不该开这一组。
+  const minQueries = Number(g.minQueriesForZeroHit ?? 200);
+  const zeroOk = queries >= minQueries;
+  const zero = zeroOk ? zeroHitCandidates(entries, per, { days, now }) : [];
 
   return {
     generatedAt: new Date(now).toISOString(),
     total: entries.length,
     queries,
-    params: { days, minSimilarity: minSim, shadow: g.shadow !== false, enabled: g.enabled !== false },
+    params: { days, minSimilarity: minSim, minQueries, shadow: g.shadow !== false, enabled: g.enabled !== false },
     rules: {
       D1: { name: "对话残渣", items: d1 },
       D2: { name: "实体污染", items: [...d2.values()] },
@@ -257,10 +260,9 @@ export function renderMarkdown(report) {
   lines.push(`# 存量治理报告 ${report.generatedAt.slice(0, 16).replace("T", " ")}`);
   lines.push("");
   lines.push(`存量 current ${report.total} 条，命中记录 ${report.queries} 次检索；窗口 ${report.params.days} 天，相似阈值 ${report.params.minSimilarity}。`);
-  if (!report.queries) {
-    // 没有命中记录时 B 组的「零命中」只剩结构信号（同话题 >=3 条），把它说清楚，
-    // 否则看上去像「这么多条都没人用过」。
-    lines.push("命中记录还是 0 次：sidecar 刚上线，B 组这一轮只有结构信号，先当参考，别据此处置。");
+  if (report.queries < report.params.minQueries) {
+    // 历史不够长时 B 组整组不开，把原因写清楚：否则一眼看上去是「95% 的库都没用」。
+    lines.push(`命中历史只有 ${report.queries} 次检索（门槛 ${report.params.minQueries}），B 组不开：这时「零命中」说明不了任何事。`);
   }
   lines.push(`模式：${report.params.shadow ? "影子（只出报告，不写库）" : "可写（apply 需显式确认）"}。`);
   lines.push("");
@@ -272,7 +274,7 @@ export function renderMarkdown(report) {
   lines.push(`| D4 精确重复 | ${r.D4.items.length} 组 | 可直接 supersede |`);
   lines.push(`| D5 疑似密钥 | ${r.D5.items.length} | 只告警，先换密钥 |`);
   lines.push(`| A 同话题高相似 | ${report.similar.length} 对 | 交模型裁决 |`);
-  lines.push(`| B 零命中 | ${report.queries ? report.zeroHit.length : "跳过（无命中历史）"} | 交模型裁决 |`);
+  lines.push(`| B 零命中 | ${report.queries >= report.params.minQueries ? report.zeroHit.length : `跳过（历史 ${report.queries}/${report.params.minQueries}）`} | 交模型裁决 |`);
   lines.push("");
   lines.push(`可处置候选合计 ${report.disposals} 条，占存量 ${(report.total ? (report.disposals / report.total) * 100 : 0).toFixed(1)}%。`);
 
@@ -312,6 +314,40 @@ const JUDGE_PROMPT = `你是记忆库的存量裁判。输入是一批候选项�
 只输出 JSON：
 {"verdicts":[{"i":1,"verdict":"same","keep":"1","why":"两边同一组数据"}]}
 i 是题号；keep 只在 same 时给，值是 1 或 2（成对题里第几条该留）；why 一句话，不超过 20 字。没有把握的题可以不输出。`;
+
+/**
+ * 判过的题记在这里，重跑时跳过。
+ *
+ * 一题一次模型调用，2100 条存量跑完要十几分钟、几十次调用；中途断了从头再来
+ * 等于把钱和时间重花一遍。按题记，跨进程可续。
+ */
+export const JUDGED_PATH = join(HOME_DIR, "govern", "judged.jsonl");
+
+export function itemKey(it) {
+  return it.kind === "pair" ? `${it.keep.id}|${it.drop.id}` : `solo|${it.id}`;
+}
+
+export function loadJudged() {
+  const out = new Set();
+  if (!existsSync(JUDGED_PATH)) return out;
+  for (const line of readFileSync(JUDGED_PATH, "utf8").split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const rec = JSON.parse(line);
+      if (rec?.key) out.add(rec.key);
+    } catch {
+      /* 坏行跳过 */
+    }
+  }
+  return out;
+}
+
+export function appendJudged(recs = []) {
+  if (!recs.length) return;
+  mkdirSync(join(HOME_DIR, "govern"), { recursive: true, mode: 0o700 });
+  const at = new Date().toISOString();
+  appendFileSync(JUDGED_PATH, recs.map((r) => JSON.stringify({ ...r, at }) + "\n").join(""));
+}
 
 /** 渲染一批题目：成对题带编号，单条题直接给正文。 */
 export function renderJudgeItems(items) {
@@ -399,9 +435,13 @@ export async function judgeCandidates({ cfg, items = [], chunkSize = 4, chat }) 
           reason: String(v?.why ?? "同一事实的旧写法").slice(0, 40),
           kind: "pair",
           entity: it.entity,
+          key: itemKey(it),
         });
       } else if (verdict === "worthless" && it.kind === "single") {
-        verdicts.push({ action: "archive", id: it.id, reason: String(v?.why ?? "治理：判无价值").slice(0, 40), verdict: "worthless", rule: it.rule });
+        verdicts.push({ action: "archive", id: it.id, reason: String(v?.why ?? "治理：判无价值").slice(0, 40), verdict: "worthless", rule: it.rule, key: itemKey(it) });
+      } else if ((verdict === "different" && it.kind === "pair") || (verdict === "worth" && it.kind === "single")) {
+        // 不动也算一次裁决结果，要记下来：不然下一轮把它再送一遍，白花一次调用。
+        verdicts.push({ action: "none", id: it.kind === "single" ? it.id : it.drop.id, verdict, kind: it.kind, entity: it.entity ?? "", key: itemKey(it) });
       }
     }
   }

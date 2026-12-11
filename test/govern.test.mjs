@@ -138,7 +138,7 @@ test("没有命中历史时 B 组不跑，也不进处置配额", () => {
   const r = buildReport({ entries, per: new Map(), queries: 0, cfg: cfgOf() });
   assert.deepEqual(r.zeroHit, []);
   assert.equal(r.disposals, 0);
-  assert.match(renderMarkdown(r), /跳过（无命中历史）/);
+  assert.match(renderMarkdown(r), /B 组不开/);
 });
 
 /* ---------- 模型裁决 ---------- */
@@ -176,7 +176,11 @@ test("裁决：same 留指定那条，worthless 归档，different 不动", asyn
   assert.equal(r.judged, 3);
   assert.equal(r.failed.length, 0);
   assert.equal(r.verdicts.length, 2);
-  assert.deepEqual(r.verdicts[0], { action: "supersede", id: "k", keepId: "d", reason: "同一句话", kind: "pair", entity: "p" });
+  assert.equal(r.verdicts[0].action, "supersede");
+  assert.equal(r.verdicts[0].id, "k");
+  assert.equal(r.verdicts[0].keepId, "d");
+  assert.equal(r.verdicts[0].reason, "同一句话");
+  assert.equal(r.verdicts[0].key, "k|d", "题号键按题面顺序算，和模型怎么选无关");
   assert.equal(r.verdicts[1].action, "archive");
   assert.equal(r.verdicts[1].id, "r1");
   assert.equal(calls.length, 1, "3 题一批就够");
@@ -190,6 +194,16 @@ test("裁决：越界题号和写坏的 keep 不闯祸", async () => {
   assert.equal(r.verdicts.length, 1);
   assert.equal(r.verdicts[0].id, "d");
   assert.equal(r.verdicts[0].keepId, "k");
+});
+
+test("判为不动也记一笔，重跑不再送审", async () => {
+  const items = candidatesOf(fakeReport(), { limit: 3 });
+  const chat = async () => ({ text: JSON.stringify({ verdicts: [{ i: 1, verdict: "different", why: "两回事" }, { i: 2, verdict: "worth", why: "有用" }] }) });
+  const r = await judgeCandidates({ cfg: {}, items, chat });
+  assert.equal(r.verdicts.length, 2);
+  assert.deepEqual(r.verdicts.map((v) => v.action), ["none", "none"]);
+  assert.equal(r.verdicts[0].key, "k|d");
+  assert.equal(r.verdicts[1].key, "solo|r1");
 });
 
 test("裁决：解析不出来整批跳过，不抛", async () => {
