@@ -231,3 +231,12 @@ test("自动一轮也受总库 5% 和 maxBatch 双重限制", async () => {
   assert.equal(r.applied, 5);
   assert.ok(r.batches.every((b) => b.done <= 8), "单批不超过 maxBatch");
 });
+
+test("通配也认落地时间：批次号跟日期无关时，按日期照样能撤", async () => {
+  const mk = (id, items, at) => writeFileSync(join(GOVERN_DIR, `backup-${id}.json`), JSON.stringify({ batchId: id, at, items }, null, 2));
+  mk("rack-77", [{ action: "archive", id: "zz", priorStatus: "current" }], "2026-10-05T10:00:00.000Z");
+  mk("rack-78", [{ action: "archive", id: "yy", priorStatus: "current" }], "2026-10-06T10:00:00.000Z");
+  const hits = listBatches({ pattern: "2026-10-05*" }).map((b) => b.batchId);
+  assert.deepEqual(hits, ["rack-77"]);
+  assert.ok(listBatches({ pattern: "rack-7*" }).length === 2, "批次号前缀照样能匹配");
+});

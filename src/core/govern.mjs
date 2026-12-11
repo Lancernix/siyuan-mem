@@ -658,18 +658,28 @@ export function listBatches({ pattern, dir = GOVERN_DIR } = {}) {
     .filter((f) => /^backup-.+\.json$/.test(f))
     .map((f) => {
       const path = join(dir, f);
+      const batchId = f.replace(/^backup-/, "").replace(/\.json$/, "");
       let at = 0;
+      let runAt = "";
       try {
         at = statSync(path).mtimeMs;
       } catch {
         /* 拿不到时间就排最后 */
       }
-      return { batchId: f.replace(/^backup-/, "").replace(/\.json$/, ""), path, at };
+      try {
+        runAt = String(JSON.parse(readFileSync(path, "utf8"))?.at ?? "");
+      } catch {
+        /* 坏备份照样能被批次号匹配到 */
+      }
+      return { batchId, path, at, runAt };
     })
     .sort((a, b) => a.at - b.at);
   if (!pattern) return rows;
   const re = globToRegExp(pattern);
-  return rows.filter((r) => re.test(r.batchId));
+  // 批次号不一定是日期：脚本自己传的 batchId（rack-1、t1）也存在。所以「2026-12-11*」
+  // 除了匹配批次号，还要匹配备份里记的落地时间——按日期撤「那天动过的所有批次」是
+  // 最自然的用法，不该因为批次号长得不像时间就漏掉。
+  return rows.filter((r) => re.test(r.batchId) || (r.runAt && re.test(r.runAt)));
 }
 
 /**
