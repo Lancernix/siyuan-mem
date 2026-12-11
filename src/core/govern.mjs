@@ -111,14 +111,26 @@ export function exactDuplicates(entries) {
  * 同话题下的高相似条目：同一事实被反复改写的形状。
  *
  * 用对称 Dice（2|A∩B|/(|A|+|B|)）而不是单向覆盖率：改写会把句子拉长或缩短，
- * 覆盖率对长度差敏感，Dice 对两侧都算进去，0.55 这个阈值实测能圈出那 6 对。
+ * 覆盖率对长度差敏感，Dice 对两侧都算进去。
+ *
+ * 比较前先把话题名从正文里摘掉。不摘的话「DSH 的 MCP 靠…」和「DSH 的 MCP 工具
+ * 是启动时全量加载」会共用话题名那一串二元组，2108 条实测能凑出 94 对 0.55 以上，
+ * 绝大多数是同一个话题的两件不同的事——同一话题不等于同一事实。
  */
 const MIN_LEN = 6;
 
+export function simTextOf(text, entity) {
+  const t = String(text ?? "");
+  const name = String(entity ?? "").trim();
+  const body = name ? t.split(name).join(" ").replace(/\s+/g, " ").trim() : t;
+  return body;
+}
+
 export function similarityPairs(entries, { min = 0.55, crossEntity = false } = {}) {
   const items = entries
-    .filter((e) => String(e.text ?? "").length >= MIN_LEN)
-    .map((e) => ({ ...e, bg: bigrams(e.text) }));
+    .map((e) => ({ ...e, body: simTextOf(e.text, e.entity) }))
+    .filter((e) => e.body.length >= MIN_LEN)
+    .map((e) => ({ ...e, bg: bigrams(e.body) }));
   const pairs = [];
   for (let i = 0; i < items.length; i++) {
     for (let j = i + 1; j < items.length; j++) {
@@ -129,6 +141,7 @@ export function similarityPairs(entries, { min = 0.55, crossEntity = false } = {
       for (const x of a.bg) if (b.bg.has(x)) inter++;
       const dice = (2 * inter) / (a.bg.size + b.bg.size || 1);
       if (dice < min) continue;
+      // 留正文长的那个当默认建议：同一件事写两遍，长的那份信息更全。
       const keep = a.text.length >= b.text.length ? a : b;
       const drop = keep === a ? b : a;
       pairs.push({ keep: { id: keep.id, text: keep.text, date: keep.date }, drop: { id: drop.id, text: drop.text, date: drop.date }, entity: a.entity, sim: Number(dice.toFixed(3)) });
@@ -212,7 +225,9 @@ export function buildReport({ entries = [], per = new Map(), queries = 0, cfg = 
   }));
 
   const similar = similarityPairs(entries, { min: minSim });
-  const zero = zeroHitCandidates(entries, per, { days, now });
+  // 没有命中历史时 B 组不跑：那时「零命中」等于「全都零命中」，跑出来是 1900 多条
+  // 的假候选，只会把真正的线索淹掉。等 sidecar 攒够窗口再开这一组。
+  const zero = queries ? zeroHitCandidates(entries, per, { days, now }) : [];
 
   return {
     generatedAt: new Date(now).toISOString(),
@@ -257,7 +272,7 @@ export function renderMarkdown(report) {
   lines.push(`| D4 精确重复 | ${r.D4.items.length} 组 | 可直接 supersede |`);
   lines.push(`| D5 疑似密钥 | ${r.D5.items.length} | 只告警，先换密钥 |`);
   lines.push(`| A 同话题高相似 | ${report.similar.length} 对 | 交模型裁决 |`);
-  lines.push(`| B 零命中 | ${report.zeroHit.length} | 交模型裁决 |`);
+  lines.push(`| B 零命中 | ${report.queries ? report.zeroHit.length : "跳过（无命中历史）"} | 交模型裁决 |`);
   lines.push("");
   lines.push(`可处置候选合计 ${report.disposals} 条，占存量 ${(report.total ? (report.disposals / report.total) * 100 : 0).toFixed(1)}%。`);
 
@@ -280,6 +295,117 @@ export function renderMarkdown(report) {
   lines.push("");
   lines.push("下一步：把 D1 / D3 / A / B 的候选交给模型裁决（same → supersede 旧的，worthless → archive，different → 不动），结果先出报告，确认后按批 apply。");
   return lines.join("\n");
+}
+
+/* ---------- 第二层：模型裁决（只产出决议，不写库） ---------- */
+
+const JUDGE_PROMPT = `你是记忆库的存量裁判。输入是一批候选项，两种形状：
+
+- 成对：同一个话题下的两条，判断是不是「同一件事写了两次」。是 → verdict=same，并给出留哪条；不是 → different。
+- 单条：判断这条记录本身还有没有保留价值。是 → worth；纯粹是过程噪音/对话残渣 → worthless。
+
+判据：
+- 只比事实，不比措辞。「拉 25 磅实际打起来 22.5」和「拉 25 磅实际打 22.5–23」是同一件事；同一话题下讲了两个不同结论的两条不是。
+- 数字、条件、结论只要有一处矛盾，就是 different——改写不会改数。
+- 单条只有在**读完看不出任何可复用信息**时才判 worthless；看不懂、不确定，一律 worth。
+
+只输出 JSON：
+{"verdicts":[{"i":1,"verdict":"same","keep":"1","why":"两边同一组数据"}]}
+i 是题号；keep 只在 same 时给，值是 1 或 2（成对题里第几条该留）；why 一句话，不超过 20 字。没有把握的题可以不输出。`;
+
+/** 渲染一批题目：成对题带编号，单条题直接给正文。 */
+export function renderJudgeItems(items) {
+  const lines = [];
+  items.forEach((it, n) => {
+    const i = n + 1;
+    if (it.kind === "pair") {
+      lines.push(`## ${i} 成对 · 话题「${it.entity || "?"}」`);
+      lines.push(`1) ${String(it.keep.text ?? "").slice(0, 200)}`);
+      lines.push(`2) ${String(it.drop.text ?? "").slice(0, 200)}`);
+    } else {
+      lines.push(`## ${i} 单条 · 话题「${it.entity || "?"}」`);
+      lines.push(String(it.text ?? "").slice(0, 200));
+    }
+  });
+  return lines.join("\n");
+}
+
+/** 报告 → 裁决题面。成对的先给（两边的信息量最大），单条在后。 */
+export function candidatesOf(report, { limit = 12 } = {}) {
+  const out = [];
+  for (const p of report.similar) {
+    out.push({ kind: "pair", entity: p.entity, keep: p.keep, drop: p.drop, sim: p.sim });
+  }
+  for (const it of report.rules.D1.items) out.push({ kind: "single", rule: "D1", id: it.id, entity: it.entity, text: it.text });
+  for (const it of report.rules.D3.items) out.push({ kind: "single", rule: "D3", id: it.id, entity: it.entity, text: it.text });
+  return out.slice(0, Math.max(0, Number(limit) || 12));
+}
+
+/**
+ * 把一批候选项交给模型，返回决议。
+ *
+ * 只产出 {action} 列表，不碰库——影子模式的整条链就到这里为止。不做拆半重试：
+ * 一批 6 题塞不下的情况很少见，真解析不出来就整批跳过，下一轮再跑；
+ * 存量治理不是热路径，宁可慢一轮也不要在这层加复杂度。
+ */
+export async function judgeCandidates({ cfg, items = [], chunkSize = 4, chat }) {
+  const call = chat ?? (await import("../util/llm.mjs")).chat;
+  const verdicts = [];
+  const failed = [];
+  const parse = (t) => JSON.parse(String(t ?? "").replace(/^\s*```(?:json)?\s*/i, "").replace(/```\s*$/, "").trim());
+
+  for (let start = 0; start < items.length; start += chunkSize) {
+    const chunk = items.slice(start, start + chunkSize);
+    let parsed;
+    // 一次重试。这个模型开思考时会把 max_tokens 吃在推理上、回包是空串：
+    // 那是额度问题，不是题目问题，重试一次通常就好，不值得拆批。
+    for (let attempt = 0; attempt < 2 && !parsed; attempt++) {
+      try {
+        const r = await call(cfg, {
+          messages: [
+            { role: "system", content: JUDGE_PROMPT },
+            { role: "user", content: renderJudgeItems(chunk) },
+          ],
+          json: true,
+          tag: "govern",
+          // 8k 而不是 2k：四题的答案不到 200 token，推理却能吃掉好几千；
+          // 给少了就是「模型什么都没说」的空回包。
+          maxTokens: 8192,
+        });
+        if (process.env.MEM_DEBUG) console.log("[govern 原文]", String(r?.text ?? "").slice(0, 800));
+        parsed = parse(r?.text);
+      } catch (e) {
+        // 只在最后一次尝试记失败：第一次的空回包重试成功的话，不该留一条假的失败。
+        if (attempt === 1) failed.push({ from: start, error: String(e?.message ?? e).slice(0, 160) });
+      }
+    }
+    if (!parsed) continue;
+    const list = Array.isArray(parsed?.verdicts) ? parsed.verdicts : [];
+    for (const v of list) {
+      const idx = Number(v?.i) - 1;
+      const it = chunk[idx];
+      // 越界题号一律丢弃：模型偶尔会把上一批的编号带回来。
+      if (!it) continue;
+      const verdict = String(v?.verdict ?? "");
+      if (verdict === "same" && it.kind === "pair") {
+        // keep 只认 1 / 2；别的值按「留第一条」处理，绝不因为模型写错就把两条都改掉。
+        const keepFirst = String(v?.keep ?? "1").trim() !== "2";
+        const keep = keepFirst ? it.keep : it.drop;
+        const drop = keepFirst ? it.drop : it.keep;
+        verdicts.push({
+          action: "supersede",
+          id: drop.id,
+          keepId: keep.id,
+          reason: String(v?.why ?? "同一事实的旧写法").slice(0, 40),
+          kind: "pair",
+          entity: it.entity,
+        });
+      } else if (verdict === "worthless" && it.kind === "single") {
+        verdicts.push({ action: "archive", id: it.id, reason: String(v?.why ?? "治理：判无价值").slice(0, 40), verdict: "worthless", rule: it.rule });
+      }
+    }
+  }
+  return { verdicts, failed, judged: items.length };
 }
 
 /* ---------- 处置 ---------- */

@@ -13,6 +13,9 @@ import { join } from "node:path";
 process.env.HOME = mkdtempSync(join(tmpdir(), "mem-govern-"));
 
 const {
+  candidatesOf,
+  judgeCandidates,
+  renderJudgeItems,
   residueWhy,
   entityPollution,
   processNoiseWhy,
@@ -127,6 +130,74 @@ test("报告：统计口径分得开，密钥不进处置配额", () => {
   const md = renderMarkdown(report);
   assert.match(md, /影子/);
   assert.match(md, /D2 实体污染/);
+});
+
+test("没有命中历史时 B 组不跑，也不进处置配额", () => {
+  const texts = ["端口 7787 是面板", "思源的 token 在配置里", "判重按二元组重合", "召回排除 archived", "原文归档走附件", "服务按十分钟一轮"];
+  const entries = texts.map((text, i) => ({ id: `e${i}`, entity: "same", date: "2026-11-01", text }));
+  const r = buildReport({ entries, per: new Map(), queries: 0, cfg: cfgOf() });
+  assert.deepEqual(r.zeroHit, []);
+  assert.equal(r.disposals, 0);
+  assert.match(renderMarkdown(r), /跳过（无命中历史）/);
+});
+
+/* ---------- 模型裁决 ---------- */
+
+const fakeReport = () => ({
+  similar: [
+    { entity: "p", sim: 0.7, keep: { id: "k", text: "锁文件要一起提交" }, drop: { id: "d", text: "锁文件必须一起提交" } },
+  ],
+  rules: {
+    D1: { items: [{ id: "r1", entity: "p", text: "好的" }] },
+    D3: { items: [{ id: "r3", entity: "q", text: "刚才改成了 5 分钟" }] },
+  },
+});
+
+test("题面：成对在前、单条在后，编号连续；limit 生效", () => {
+  const items = candidatesOf(fakeReport(), { limit: 3 });
+  assert.deepEqual(items.map((i) => i.kind), ["pair", "single", "single"]);
+  const text = renderJudgeItems(items);
+  assert.match(text, /## 1 成对/);
+  assert.match(text, /## 3 单条/);
+  assert.equal(candidatesOf(fakeReport(), { limit: 1 }).length, 1);
+});
+
+test("裁决：same 留指定那条，worthless 归档，different 不动", async () => {
+  const items = candidatesOf(fakeReport(), { limit: 3 });
+  const calls = [];
+  const chat = async (cfg, { messages }) => {
+    calls.push(messages);
+    const user = messages.at(-1).content;
+    // 第 1 题判同一件事且留第 2 条；第 2 题判 worthless；第 3 题不输出。
+    assert.match(user, /成对/);
+    return { text: JSON.stringify({ verdicts: [{ i: 1, verdict: "same", keep: "2", why: "同一句话" }, { i: 2, verdict: "worthless", why: "只是应答" }] }) };
+  };
+  const r = await judgeCandidates({ cfg: {}, items, chat });
+  assert.equal(r.judged, 3);
+  assert.equal(r.failed.length, 0);
+  assert.equal(r.verdicts.length, 2);
+  assert.deepEqual(r.verdicts[0], { action: "supersede", id: "k", keepId: "d", reason: "同一句话", kind: "pair", entity: "p" });
+  assert.equal(r.verdicts[1].action, "archive");
+  assert.equal(r.verdicts[1].id, "r1");
+  assert.equal(calls.length, 1, "3 题一批就够");
+});
+
+test("裁决：越界题号和写坏的 keep 不闯祸", async () => {
+  const items = candidatesOf(fakeReport(), { limit: 3 });
+  const chat = async () => ({ text: JSON.stringify({ verdicts: [{ i: 9, verdict: "same", keep: "2" }, { i: 1, verdict: "same", keep: "???" }, { i: 2, verdict: "same" }] }) });
+  const r = await judgeCandidates({ cfg: {}, items, chat });
+  // 越界丢弃；keep 写错按留第 1 条；单条题上的 same 无效。
+  assert.equal(r.verdicts.length, 1);
+  assert.equal(r.verdicts[0].id, "d");
+  assert.equal(r.verdicts[0].keepId, "k");
+});
+
+test("裁决：解析不出来整批跳过，不抛", async () => {
+  const items = candidatesOf(fakeReport(), { limit: 3 });
+  const chat = async () => ({ text: "我觉得都还行" });
+  const r = await judgeCandidates({ cfg: {}, items, chat });
+  assert.equal(r.verdicts.length, 0);
+  assert.equal(r.failed.length, 1);
 });
 
 /* ---------- 处置的三道门 ---------- */

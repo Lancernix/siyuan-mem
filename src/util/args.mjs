@@ -18,6 +18,9 @@ const VALUED = new Set([
   "min",
   // 面板放域名后面用：--bind / --allow-host / --auth 都是值参数。
   "bind", "allow-host", "auth",
+  // 治理：--apply 吃决议文件路径，--judge 吃题量。漏了它们，路径会被当成
+  // 位置参数丢掉，apply 变成「没给文件」的报错，judge 静默用默认值。
+  "apply", "judge",
 ]);
 
 export function parseArgs(argv) {

@@ -17,7 +17,7 @@ import { drop, pending, readSession } from "../core/inbox.mjs";
 import { searchEntries } from "../core/search.mjs";
 import { listTopics, listEntries } from "../core/browse.mjs";
 import { findDuplicates, pickPairs } from "../core/dups.mjs";
-import { buildReport, renderMarkdown, applyDecisions, GOVERN_DIR } from "../core/govern.mjs";
+import { buildReport, renderMarkdown, applyDecisions, candidatesOf, judgeCandidates, GOVERN_DIR } from "../core/govern.mjs";
 import { hitCounts } from "../core/hits.mjs";
 import { join } from "node:path";
 import { archiveEntries } from "../core/archive.mjs";
@@ -62,6 +62,7 @@ const USAGE = `mem —— 把 harness 会话变成思源笔记里的记忆条目
                                   （不删块，原文指针保住）
   mem govern                      存量治理报告：规则提名 + 相似组 + 零命中，不写库
                                   （--limit --min --days；报告落到 ~/.siyuan-mem/govern/）
+  mem govern --judge [n]          把候选交给模型裁决，产出决议文件（仍不写库）
   mem govern --apply <决议.json> --yes
                                   按模型裁决落地处置；先备份原状态，单批有上限
   mem review [n]                  列最近 n 条，人工扫一眼
@@ -633,6 +634,28 @@ async function cmdGovern(args, flags) {
 
   console.log(renderMarkdown(report));
   console.log(`\n报告：${md}\n明细：${json}`);
+
+  if (!flags.judge) return;
+  // 裁决这一步同样不写库：产出的是决议文件，apply 是另一条命令。
+  if (!hasModel(cfg)) throw new Error("还没配模型：先 mem model use <provider>，judge 要调它");
+  const items = candidatesOf(report, { limit: flags.judge === true ? 12 : Number(flags.judge) || 12 });
+  if (!items.length) {
+    console.log("\n没有要裁决的候选。");
+    return;
+  }
+  console.log(`\n交给模型裁决 ${items.length} 题…`);
+  const { verdicts, failed, judged } = await judgeCandidates({ cfg, items });
+  const dfile = join(GOVERN_DIR, `decisions-${stamp}.json`);
+  writeFileSync(dfile, JSON.stringify(verdicts, null, 2) + "\n");
+  console.log(`裁决 ${judged} 题：可处置 ${verdicts.length} 条，调用失败 ${failed.length} 批。`);
+  for (const f of failed) console.log(`  第 ${f.from + 1} 题起的那批没成：${f.error}`);
+  for (const v of verdicts.slice(0, 20)) {
+    console.log(`  ${v.action === "supersede" ? `过时 ${v.id} → 留 ${v.keepId}` : `归档 ${v.id}`}  ${v.reason}`);
+  }
+  if (verdicts.length) {
+    console.log(`决议：${dfile}`);
+    console.log("这一步没动库。确认后：govern.shadow=false，再 mem govern --apply 上面的决议文件 --yes。");
+  }
 }
 
 async function cmdRemember(flags, words) {
