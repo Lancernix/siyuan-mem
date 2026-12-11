@@ -449,3 +449,39 @@ test("undo 不把「之后又被正常取代」的条目恢复成 current", asyn
   const r2 = await undoBatch({ store, batchId: "t-undo3" });
   assert.equal(r2.changed.length, 1);
 });
+
+test("limit: 0 就是一条都不要，不兜成默认 12", () => {
+  const report = {
+    similar: Array.from({ length: 5 }, (_, i) => ({ keep: { id: `k${i}` }, drop: { id: `d${i}` }, entity: "e", sim: 0.9 })),
+    zeroHit: [],
+    rules: { D1: { items: [] }, D3: { items: [] } },
+  };
+  assert.equal(candidatesOf(report, { limit: 0 }).length, 0);
+  assert.equal(candidatesOf(report, {}).length, 5);
+});
+
+test("报告之后被手动归档的条目，落地时不硬改成 superseded", async () => {
+  const store = fakeStore();
+  store.blockState = async () => ({ exists: true, status: "archived", by: "" });
+  const r = await applyDecisions({ store, decisions: [{ id: "a", action: "supersede", keepId: "k" }], cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-arch-changed" });
+  assert.equal(r.done.length, 0);
+  assert.equal(r.skipped.length, 1);
+  assert.match(r.skipped[0].why, /已被归档/);
+  assert.equal(store.calls.length, 0);
+});
+
+test("已经被别处取代成另一条的，落地时也跳过", async () => {
+  const store = fakeStore();
+  store.blockState = async () => ({ exists: true, status: "superseded", by: "other" });
+  const r = await applyDecisions({ store, decisions: [{ id: "a", action: "supersede", keepId: "k" }], cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-sup-changed" });
+  assert.equal(r.done.length, 0);
+  assert.equal(r.skipped.length, 1);
+  assert.match(r.skipped[0].why, /已被另一条取代/);
+});
+
+test("缺块报错文案指向 blockState，不再写 statusOf", async () => {
+  const store = fakeStore();
+  store.blockState = async () => ({ exists: false, status: "", by: "" });
+  const r = await applyDecisions({ store, decisions: [{ id: "gone", action: "archive" }], cfg: cfgOf({ shadow: false }), total: 100, batchId: "t-msg" });
+  assert.match(r.failed[0].error, /blockState/);
+});

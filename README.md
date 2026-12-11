@@ -372,6 +372,7 @@ mem govern                      # 出报告（json + md 落到 ~/.siyuan-mem/gov
 mem govern --days 90 --min 0.55 # 这两项会覆盖配置；不生效就是 bug
 mem govern --json /tmp/r.json   # 指定落盘路径（--md 同理）
 mem govern --judge 24           # 把候选交给模型裁决，产出决议文件，仍不写库
+mem govern --exact              # D4 精确重复直接生成 supersede 决议文件（按 8 条拆批）
 mem govern --apply 决议.json --yes   # 关掉 shadow 之后才谈得上落地
 mem govern --undo <批次号> --yes     # 按备份整批撤回（先不带 --yes 干跑）
 ```

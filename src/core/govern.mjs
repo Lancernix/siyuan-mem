@@ -429,7 +429,9 @@ export function renderJudgeItems(items) {
  * 每个单条组各 1 条，谁都不会被饿死。
  */
 export function candidatesOf(report, { limit = 12 } = {}) {
-  const cap = Math.max(0, Number(limit) || 12);
+  // limit: 0 的意思是「一条都不要」，不能用 `Number(0) || 12` 兜成 12。
+  const want = limit === undefined || limit === null ? 12 : Number(limit);
+  const cap = Number.isFinite(want) ? Math.max(0, Math.floor(want)) : 12;
   const pairs = (report.similar ?? []).map((p) => ({ kind: "pair", entity: p.entity, keep: p.keep, drop: p.drop, sim: p.sim }));
   const d1 = (report.rules?.D1?.items ?? []).map((it) => ({ kind: "single", rule: "D1", id: it.id, entity: it.entity, text: it.text }));
   const d3 = (report.rules?.D3?.items ?? []).map((it) => ({ kind: "single", rule: "D3", id: it.id, entity: it.entity, text: it.text }));
@@ -604,9 +606,21 @@ export async function applyDecisions({ store, decisions = [], cfg = {}, total = 
   for (const d of items) {
     try {
       if (d.missing) {
-        // statusOf 查不到块 = 块被手删或 id 打错。不能算进「已处置」。
-        failed.push({ id: d.id, error: "块不存在（statusOf 查不到）" });
+        // blockState 说块不存在 = 被手删或 id 打错。不能算进「已处置」。
+        failed.push({ id: d.id, error: "块不存在（blockState 查不到）" });
       } else if (d.action === "supersede") {
+        // 报告生成到落地之间库里可能已经变了：这条被手动归档、或已经被别处取代成
+        // 另一条。硬改会把「归档原因/归档时间」这类属性和 superseded 混在一起，
+        // 变成一条状态自相矛盾的条目——跳过并说清楚。
+        const cur = await store.blockState(d.id).catch(() => null);
+        if (cur?.exists && cur.status === "archived") {
+          skipped.push({ id: d.id, why: "这条已被归档（archived），不改取代状态" });
+          continue;
+        }
+        if (cur?.exists && cur.status === "superseded" && cur.by && d.keepId && cur.by !== d.keepId) {
+          skipped.push({ id: d.id, why: `已被另一条取代（→ ${cur.by}），不改写` });
+          continue;
+        }
         await store.supersede(d.id, d.keepId ?? "");
         // 不在写完立刻回读：思源的 SQL 索引有 3 秒左右的延迟，回读会把成功读成
         // 失败。存在性在备份阶段已经查过一次，这里只认「写调用没抛异常」。

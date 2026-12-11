@@ -695,10 +695,19 @@ async function cmdGovern(args, flags) {
     }
     if (!dec.length) console.log("\n没有精确重复，不用处置。");
     else {
-      const f = join(GOVERN_DIR, `decisions-exact-${stamp}.json`);
-      writeFileSync(f, JSON.stringify(dec, null, 2) + "\n");
-      console.log(`\n精确重复 ${dec.length} 条，决议：${f}`);
-      console.log(`落地（单批上限 8 条，多了要自己拆）：mem govern --apply ${f} --yes`);
+      // 按单批上限直接拆好：之前只生成一个文件，超过 8 条时 apply 会整批拒绝，
+      // 提示让人自己拆——那等于把「不会用」写进了产出里。
+      const per = Math.max(1, Math.min(Number(g.maxBatch ?? 8) || 8, 50));
+      const files = [];
+      for (let i = 0; i < dec.length; i += per) {
+        const n = files.length + 1;
+        const f = join(GOVERN_DIR, `decisions-exact-${stamp}-${n}.json`);
+        writeFileSync(f, JSON.stringify(dec.slice(i, i + per), null, 2) + "\n");
+        files.push(f);
+      }
+      console.log(`\n精确重复 ${dec.length} 条，拆成 ${files.length} 批（每批 ≤${per} 条）：`);
+      for (const f of files) console.log(`  ${f}`);
+      console.log(`落地：mem govern --apply <上面的文件> --yes，一次一个文件。`);
     }
   }
 
