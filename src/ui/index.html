@@ -3,11 +3,22 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#13100e">
 <title>mem · 思源记忆</title>
 <link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
+
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+  <symbol id="i-chart" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 16v-5M12 19V7M17 16v-8"/></symbol>
+  <symbol id="i-pulse" viewBox="0 0 24 24"><path d="M3 12h4l2-6 4 12 2-6h6"/></symbol>
+  <symbol id="i-signal" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></symbol>
+</svg>
+<a class="skip" href="#flow">跳到条目</a>
+<h1 class="sr-only">思源记忆面板</h1>
 
 <header class="topbar">
   <div class="brand">
@@ -15,16 +26,21 @@
     <span>思源记忆</span>
   </div>
 
+  <div class="views" role="tablist" aria-label="页面">
+    <button role="tab" aria-selected="true" data-page="overview">总览</button>
+    <button role="tab" aria-selected="false" data-page="entries">条目</button>
+  </div>
+
   <div class="status" id="status">
     <i class="dot idle" id="status-dot"></i>
-    <span class="status-text" id="status-text">读取中…</span>
+    <span class="status-text" id="status-text" aria-live="polite">读取中…</span>
     <span class="status-sub" id="status-sub"></span>
   </div>
 
   <label class="search" role="search">
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
-    <input id="q" type="search" placeholder="搜索条目、话题、会话" autocomplete="off" spellcheck="false">
-    <kbd>⌘K</kbd>
+    <input id="q" name="q" type="search" placeholder="搜索条目、话题、会话…" autocomplete="off" spellcheck="false">
+    <kbd id="search-key">⌘K</kbd>
   </label>
 
   <div class="right">
@@ -52,11 +68,39 @@
   </div>
 </header>
 
-<div class="alertbar" id="alertbar" hidden>
+<div class="alertbar" id="alertbar" role="status" aria-live="polite" hidden>
   <span class="alert-text" id="alert-text"></span>
   <button class="btn" id="alert-clear">知道了</button>
 </div>
 
+<main class="overview-page" id="view-overview" aria-label="总览">
+  <div class="metrics" id="ov-metrics">
+    <div class="metric"><div class="k">在用条目</div><div class="v" id="ov-current">—</div><div class="s" id="ov-current-sub">读取中…</div></div>
+    <div class="metric"><div class="k">今日写入</div><div class="v" id="ov-written">—</div><div class="s" id="ov-written-sub">读取中…</div></div>
+    <div class="metric"><div class="k">判重合并率</div><div class="v" id="ov-merge">—</div><div class="s" id="ov-merge-sub">读取中…</div></div>
+    <div class="metric"><div class="k">话题 / 会话</div><div class="v" id="ov-topics">—</div><div class="s" id="ov-topics-sub">读取中…</div></div>
+  </div>
+  <div class="grid4">
+    <section class="card" aria-label="话题与来源">
+      <h2><svg class="ico"><use href="#i-chart"/></svg>话题与来源</h2>
+      <div id="ov-card-topics"><p class="empty">读取中…</p></div>
+    </section>
+    <section class="card" aria-label="运行状态">
+      <h2><svg class="ico"><use href="#i-pulse"/></svg>运行状态 <span class="hint" id="ov-health">读取中…</span></h2>
+      <div id="ov-card-runtime"><p class="empty">读取中…</p></div>
+    </section>
+    <section class="card" aria-label="来源心跳">
+      <h2><svg class="ico"><use href="#i-signal"/></svg>来源心跳</h2>
+      <div id="ov-card-sources"><p class="empty">读取中…</p></div>
+    </section>
+    <section class="card" aria-label="最近活动">
+      <h2><svg class="ico"><use href="#i-clock"/></svg>最近活动</h2>
+      <div id="ov-card-activity"><p class="empty">读取中…</p></div>
+    </section>
+  </div>
+</main>
+
+<section id="view-entries" hidden>
 <div class="shell" id="shell">
   <nav class="pane" aria-label="话题">
     <div class="nav-tabs" role="tablist">
@@ -116,7 +160,7 @@
   <div class="settings-body" id="settings-body"></div>
 </aside>
 
-<div class="toast" id="toast" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 <div class="drawer-scrim" id="scrim" hidden></div>
 <section class="drawer" id="drawer" hidden aria-label="worker">
@@ -150,6 +194,7 @@
     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m6 15 6-6 6 6"/></svg>
   </button>
 </footer>
+</section>
 
 <script type="module" src="app.js"></script>
 </body>

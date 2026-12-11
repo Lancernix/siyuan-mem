@@ -69,6 +69,9 @@ function applyLook({ brand, theme, density }) {
 }
 
 function bootLook() {
+  // 快捷键提示跟平台走，不要把 Mac 的 ⌘ 硬塞给 Windows 用户。
+  const key = $("search-key");
+  if (key && !/Mac|iPhone|iPad/.test(navigator.platform)) key.textContent = "Ctrl K";
   let brand = "copper";
   let theme = matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
   let density = "cozy";
@@ -183,7 +186,7 @@ function renderTopics() {
     }
     el.innerHTML = sorted(S.days)
       .map(
-        (t) => `<li data-day="${esc(t.date)}" ${t.date === S.day ? 'aria-current="true"' : ""}>
+        (t) => `<li data-day="${esc(t.date)}" role="button" tabindex="0" ${t.date === S.day ? 'aria-current="true"' : ""}>
           <span class="name">${esc(t.date)}</span>
           <span class="n num">${t.count ?? 0}</span>
         </li>`
@@ -199,7 +202,7 @@ function renderTopics() {
     }
     el.innerHTML = sorted(S.sessions)
       .map(
-        (t) => `<li data-session="${esc(t.id)}" ${t.id === S.session ? 'aria-current="true"' : ""}>
+        (t) => `<li data-session="${esc(t.id)}" role="button" tabindex="0" ${t.id === S.session ? 'aria-current="true"' : ""}>
           <span class="name" title="${esc(t.id)}">${esc(String(t.session ?? t.id).slice(0, 10))}${t.split ? ` · ${esc(String(t.date).slice(5))}` : t.project ? ` · ${esc(t.project)}` : ""}</span>
           <span class="n num">${t.count ?? 0}</span>
           <span class="date num">${esc((t.last ?? "").slice(5))}</span>
@@ -216,7 +219,7 @@ function renderTopics() {
   }
   el.innerHTML = sorted(S.topics)
     .map(
-      (t) => `<li data-topic="${esc(t.name)}" ${t.name === S.topic ? 'aria-current="true"' : ""}>
+      (t) => `<li data-topic="${esc(t.name)}" role="button" tabindex="0" ${t.name === S.topic ? 'aria-current="true"' : ""}>
         <span class="name" title="${esc(t.name)}">${esc(t.name)}</span>
         <span class="n num">${t.count ?? 0}</span>
         <span class="date num">${esc((t.last ?? "").slice(5))}</span>
@@ -274,7 +277,7 @@ function renderFlow() {
         status === "current"
           ? ""
           : `<span class="badge ${STATUS_CLASS[status] || "mute"}">${esc(STATUS_LABEL[status] || status)}</span>`;
-      return `<li class="entry" data-id="${esc(h.id)}" ${h.id === S.selectedId ? 'aria-current="true"' : ""}>
+      return `<li class="entry" data-id="${esc(h.id)}" role="button" tabindex="0" ${h.id === S.selectedId ? 'aria-current="true"' : ""}>
         <div class="l1">
           <span class="brief">${S.q ? mark(h.brief || firstLine(h.text), S.terms) : esc(h.brief || firstLine(h.text))}</span>
           ${statusTag}
@@ -373,6 +376,7 @@ function renderState() {
   $("w-written").textContent = String(today.written ?? 0);
   $("w-merge").textContent = `${today.mergeRate ?? 0}%`;
   $("w-last").textContent = st.siyuan?.version ? `思源 ${st.siyuan.version}` : "—";
+  if ($("view-overview") && !$("view-overview").hidden) renderOverview();
 }
 
 /* ---------- worker 抽屉 ---------- */
@@ -675,6 +679,7 @@ async function loadTopics() {
   S.topicsTotal = d.total ?? S.topics.length;
   S.leftLoading = false;
   renderTopics();
+  if ($("view-overview") && !$("view-overview").hidden) renderOverview();
 }
 
 async function loadDays() {
@@ -789,9 +794,123 @@ async function loadState() {
   }
 }
 
+/* ---------- 总览页 ---------- */
+function ovText(id, value) {
+  const el = $(id);
+  if (el) el.textContent = value;
+}
+function ovTry(id, fn) {
+  const el = $(id);
+  if (!el) return;
+  try {
+    el.innerHTML = fn();
+  } catch (e) {
+    el.innerHTML = `<p class="empty">读取失败：${esc(e.message)}</p>`;
+  }
+}
+function ovBar(k, v, max, cls = "") {
+  const n = Number(v) || 0;
+  const top = Number(max) || 0;
+  const w = top > 0 ? Math.max(2, Math.round((n / top) * 100)) : 2;
+  return `<div class="ov-row"><span class="k">${esc(k)}</span><span class="ov-track"><span class="ov-fill ${cls}" style="width:${w}%"></span></span><span class="ov-v num">${esc(n)}</span></div>`;
+}
+function renderOverview() {
+  const st = S.state ?? {};
+  const stats = st.stats ?? {};
+  const today = st.today ?? {};
+  const use = st.usage ?? {};
+  try {
+    ovText("ov-current", stats.current ?? "—");
+    ovText("ov-current-sub", `过时 ${stats.superseded ?? 0} · 归档 ${stats.archived ?? 0}`);
+    ovText("ov-written", today.written ?? "—");
+    ovText("ov-written-sub", `判重跳过 ${today.covered ?? 0}`);
+    ovText("ov-merge", `${today.mergeRate ?? 0}%`);
+    ovText("ov-merge-sub", `今日模型 ${use.calls ?? 0} 次 · 失败 ${use.failed ?? 0}`);
+    ovText("ov-topics", S.topicsTotal || S.topics.length || "—");
+    const latest = S.topics.find((t) => t.last)?.last?.slice(0, 10) || "—";
+    ovText("ov-topics-sub", `来源 ${(S.sources?.machines ?? []).length} 台 · 最新 ${latest}`);
+  } catch (e) {
+    ovText("ov-current", "—");
+    ovText("ov-written", "—");
+    ovText("ov-merge", "—");
+    ovText("ov-topics", "—");
+  }
+
+  ovTry("ov-card-topics", () => {
+    const total = Number(stats.total) || 1;
+    const topics = (S.topics ?? []).slice(0, 4);
+    const tmax = topics[0]?.count || 1;
+    const rec = S.sources?.received ?? [];
+    const rmax = rec[0]?.entries || 1;
+    return `<p class="ov-sub">条目状态</p>
+      ${ovBar("在用", stats.current ?? 0, total)}
+      ${ovBar("过时", stats.superseded ?? 0, total, "warn")}
+      ${ovBar("归档", stats.archived ?? 0, total)}
+      <p class="ov-sub">话题分布</p>
+      ${topics.map((t) => ovBar(t.name, t.count ?? 0, tmax)).join("")}
+      <p class="ov-sub">来源分布</p>
+      ${rec.slice(0, 3).map((r) => ovBar(r.harness, r.entries ?? 0, rmax)).join("") || `<p class="empty">还没有来源数据</p>`}`;
+  });
+
+  ovTry("ov-card-runtime", () => {
+    const svc = st.service ?? {};
+    const qn = (st.queue ?? []).length;
+    const dead = typeof st.dead === "number" ? st.dead : (st.dead?.total ?? 0);
+    const alerts = (st.alerts ?? []).length;
+    const healthy = !alerts && !(st.busy?.running) && dead === 0;
+    $("ov-health").innerHTML = healthy
+      ? `<svg class="ico ok" style="margin-right:2px"><use href="#i-ok"/></svg>健康`
+      : `${alerts} 条告警`;
+    return `<dl class="ov-kv">
+      <div><dt>服务</dt><dd>${svc.at || svc.pid ? "运行中" : "未运行"} · 第 ${svc.round ?? "—"} 轮</dd></div>
+      <div><dt>最近心跳</dt><dd>${svc.at ? relTime(svc.at) : "—"}</dd></div>
+      <div><dt>队列 / 死信</dt><dd>${qn} / ${dead}</dd></div>
+      <div><dt>告警</dt><dd>${alerts || "无"}</dd></div>
+      <div><dt>今日模型</dt><dd>${use.calls ?? 0} 次 · 失败 ${use.failed ?? 0}</dd></div>
+      <div><dt>判重合并率</dt><dd>${today.mergeRate ?? 0}%</dd></div>
+      <div><dt>思源版本</dt><dd>${esc(st.siyuan?.version ?? "—")}</dd></div>
+      <div><dt>当前模型</dt><dd>${esc(st.model?.model ?? "—")}</dd></div>
+    </dl>`;
+  });
+
+  ovTry("ov-card-sources", () => {
+    const d = S.sources ?? {};
+    const machines = d.machines ?? [];
+    const rec = d.received ?? [];
+    return `${machines.map((m) => `<p class="ov-note">${esc(m.machine)} · ${m.receivedAt ? relTime(m.receivedAt) : "—"}上报 · v${esc(m.version ?? "—")}</p>
+      <p class="ov-muted">${(m.harnesses ?? []).filter((h) => h.sessions > 0).map((h) => `${esc(h.name)} ${h.sessions} 个会话`).join(" · ") || "没有活跃来源"}</p>`).join("") || `<p class="empty">还没有机器上报</p>`}
+      <p class="ov-sub">各来源收录 / 在用</p>
+      ${rec.slice(0, 5).map((r) => `<div class="ov-row"><span class="k">${esc(r.harness)}</span><span class="ov-v num">${r.entries ?? 0} / ${r.current ?? 0}</span></div>`).join("")}
+      ${(machines[0]?.unsupported ?? []).length ? `<p class="ov-muted">装过但收不了：${esc(machines[0].unsupported.join("、"))}</p>` : ""}`;
+  });
+
+  ovTry("ov-card-activity", () => {
+    const lines = (st.log ?? []).slice(-6).reverse();
+    return `<ul class="ov-log">${lines.map((line) => `<li>${esc(String(line).slice(0, 110))}<small>${esc(String(line).slice(0, 16))}</small></li>`).join("") || `<li>暂无活动</li>`}</ul>`;
+  });
+}
+
+function applyPage(page, remember = true) {
+  const entries = page === "entries";
+  $("view-overview").hidden = entries;
+  $("view-entries").hidden = !entries;
+  for (const b of document.querySelectorAll(".views button")) {
+    b.setAttribute("aria-selected", String((b.dataset.page === "entries") === entries));
+  }
+  if (remember) {
+    const u = new URL(location.href);
+    u.searchParams.set("page", entries ? "entries" : "overview");
+    history.replaceState(null, "", u);
+  }
+  if (!entries) renderOverview();
+}
+
 /* ---------- 事件 ---------- */
 let qTimer = 0;
 function wire() {
+  for (const b of document.querySelectorAll(".views button")) {
+    b.addEventListener("click", () => applyPage(b.dataset.page));
+  }
   $("topics").addEventListener("click", (e) => {
     const li = e.target.closest("li[data-topic], li[data-session], li[data-day]");
     if (!li) return;
@@ -811,6 +930,20 @@ function wire() {
       loadDayEntries(S.day).catch(showError);
     }
   });
+
+  // 列表项看起来像按钮，就得能像按钮一样用键盘打开——鼠标点击之外补 Enter / Space。
+  for (const [box, selector] of [
+    [$("topics"), "li[data-topic], li[data-session], li[data-day]"],
+    [$("flow"), "li[data-id]"],
+  ]) {
+    box.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const li = e.target.closest(selector);
+      if (!li) return;
+      e.preventDefault();
+      li.click();
+    });
+  }
 
   document.querySelectorAll(".nav-tabs button[data-view]").forEach((tab) => {
     tab.addEventListener("click", async () => {
@@ -1065,6 +1198,8 @@ renderFlow();
 }
 bootWidth();
 wire();
+applyPage(new URLSearchParams(location.search).get("page") === "entries" ? "entries" : "overview", false);
+if (!$("view-overview").hidden) loadSources().then(renderOverview).catch(() => {});
 openDrawer(S.drawer.open);
 openSettings(S.settings.open);
 loadState();
