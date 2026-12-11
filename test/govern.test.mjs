@@ -1,0 +1,184 @@
+/**
+ * 治理：规则只提名、相似组召起、零命中判定、处置的三道门。
+ *
+ * 最要紧的是最后那组：影子模式没关就别想写库，批量超过上限就整批拒绝，
+ * 处置前一定先落一份带原状态的备份。这三条错一条，事故都是成规模的。
+ */
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+process.env.HOME = mkdtempSync(join(tmpdir(), "mem-govern-"));
+
+const {
+  residueWhy,
+  entityPollution,
+  processNoiseWhy,
+  secretWhy,
+  exactDuplicates,
+  similarityPairs,
+  zeroHitCandidates,
+  buildReport,
+  renderMarkdown,
+  applyDecisions,
+  GOVERN_DIR,
+} = await import("../src/core/govern.mjs");
+
+const cfgOf = (over = {}) => ({ govern: { enabled: true, shadow: true, maxBatch: 50, maxRatio: 0.05, ...over } });
+
+/* ---------- 规则 ---------- */
+
+test("D1 对话残渣：短应答提名，正常短结论不提名", () => {
+  assert.ok(residueWhy("好的"));
+  assert.ok(residueWhy("哈哈那也行"));
+  assert.ok(residueWhy("我们这边已经改好了，你看下"));
+  // 超过 30 字就不算残渣：长句通常带着上下文。
+  assert.equal(residueWhy("我们这边已经改好了，你看下这个链路是不是还需要再确认一遍日志级别和重试次数"), "");
+  // 不含应答词、人称、语气词的短事实不该被提名。
+  assert.equal(residueWhy("端口 7787"), "");
+});
+
+test("D2 实体污染：分隔符与名单外字符", () => {
+  assert.ok(entityPollution("a/b"));
+  assert.ok(entityPollution("甲;乙"));
+  assert.ok(entityPollution("a=b"));
+  assert.equal(entityPollution("mcp-adapter"), "");
+  assert.equal(entityPollution("思源笔记"), "");
+  // 白名单里的符号是 [字母数字下划线 中文 空格 . - + #]，冒号不在内：
+  // 它多半是「话题:细节」这种拼接痕迹，正是实体修复批次要的那类。
+  assert.ok(entityPollution("node:22"));
+});
+
+test("D3 过程流水：有改动过程没结论才提名", () => {
+  assert.ok(processNoiseWhy("刚才改成了 5 分钟"));
+  assert.ok(processNoiseWhy("今天改成轮询"));
+  assert.equal(processNoiseWhy("刚才改成 5 分钟，结论是默认值要更短"), "", "带结论的不提名");
+  assert.equal(processNoiseWhy("把间隔改为 5 分钟"), "", "没有过程词（本轮/今天/刚才）不算流水");
+  // 超过 60 字窗口的改动描述不算：结论通常跟在后面。
+  const long = "当时先在配置文件里把这地方改成了另一种写法，后来又改回来了，".repeat(3);
+  assert.equal(processNoiseWhy(long), "");
+});
+
+test("D5 疑似密钥：要有长串 key 且附近有说明", () => {
+  assert.ok(secretWhy("token 是 sk-abcdefgh1234"));
+  assert.ok(secretWhy("密钥 mp-0000000000abcdef 存在服务器上"));
+  assert.equal(secretWhy("sk-abcdefgh1234"), "", "没有邻近说明的裸串不算");
+  assert.equal(secretWhy("token 放在环境变量里"), "");
+});
+
+/* ---------- 候选召起 ---------- */
+
+test("D4 精确重复：同正文成组，留日期新的", () => {
+  const entries = [
+    { id: "a", entity: "x", date: "2026-11-01", text: "接口超时设 5 秒" },
+    { id: "b", entity: "x", date: "2026-12-01", text: "接口超时设 5 秒" },
+    { id: "c", entity: "x", date: "2026-12-02", text: "接口超时设 8 秒" },
+  ];
+  const groups = exactDuplicates(entries);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].keep.id, "b");
+  assert.deepEqual(groups[0].drop.map((d) => d.id), ["a"]);
+});
+
+test("A 同话题高相似：同话题才算，跨话题不算", () => {
+  const entries = [
+    { id: "a", entity: "pnpm", date: "2026-11-01", text: "pnpm 的锁文件要一起提交，否则 CI 装出来的版本会漂" },
+    { id: "b", entity: "pnpm", date: "2026-11-05", text: "pnpm 锁文件必须一起提交，不然 CI 装出来的版本会漂移" },
+    { id: "c", entity: "npm", date: "2026-11-06", text: "pnpm 的锁文件要一起提交，否则 CI 装出来的版本会漂" },
+  ];
+  const pairs = similarityPairs(entries, { min: 0.55 });
+  assert.equal(pairs.length, 1);
+  // 默认建议留正文长的那个（信息更全），真正的去留由模型裁决。
+  assert.equal(pairs[0].keep.id, "b");
+  assert.equal(pairs[0].drop.id, "a");
+  assert.ok(pairs[0].sim >= 0.55 && pairs[0].sim <= 1);
+});
+
+test("B 零命中：同话题够多、且近期没被召回才算", () => {
+  const entries = [
+    { id: "a", entity: "e", date: "2026-01-01", text: "很久没被用过的一条" },
+    { id: "b", entity: "e", date: "2026-01-02", text: "第二条" },
+    { id: "c", entity: "e", date: "2026-01-03", text: "第三条" },
+    { id: "d", entity: "solo", date: "2026-01-04", text: "孤零零一条，零命中也不动" },
+  ];
+  const per = new Map([["b", { n: 3, top1: 1, last: new Date().toISOString() }]]);
+  const out = zeroHitCandidates(entries, per, { days: 90, minSameEntity: 3 });
+  assert.deepEqual(out.map((x) => x.id), ["a", "c"]);
+  assert.ok(!out.some((x) => x.id === "b"), "近期命中过的不算");
+  assert.ok(!out.some((x) => x.id === "d"), "同话题不足 3 条的不算");
+});
+
+test("报告：统计口径分得开，密钥不进处置配额", () => {
+  const entries = [
+    { id: "a", entity: "e;f", date: "2026-12-01", text: "好的" },
+    { id: "b", entity: "e", date: "2026-12-01", text: "token 是 sk-abcdefgh1234，先记一下" },
+    { id: "c", entity: "e", date: "2026-12-01", text: "刚才改成 5 分钟" },
+  ];
+  const report = buildReport({ entries, per: new Map(), queries: 3, cfg: cfgOf() });
+  assert.equal(report.total, 3);
+  assert.equal(report.rules.D1.items.length, 1);
+  assert.equal(report.rules.D2.items.length, 1);
+  assert.equal(report.rules.D3.items.length, 1);
+  assert.equal(report.rules.D5.items.length, 1);
+  // D2 是实体修复、D5 只告警：两者都不进处置配额。
+  assert.equal(report.disposals, report.rules.D1.items.length + report.rules.D3.items.length);
+  const md = renderMarkdown(report);
+  assert.match(md, /影子/);
+  assert.match(md, /D2 实体污染/);
+});
+
+/* ---------- 处置的三道门 ---------- */
+
+function fakeStore() {
+  const calls = [];
+  return {
+    calls,
+    statusOf: async () => "current",
+    supersede: async (id, keepId) => calls.push({ kind: "supersede", id, keepId }),
+    archive: async (ids, { reason } = {}) => calls.push({ kind: "archive", ids, reason }),
+  };
+}
+
+test("影子模式没关，绝不写库", async () => {
+  const store = fakeStore();
+  await assert.rejects(() => applyDecisions({ store, decisions: [{ id: "a", action: "archive" }], cfg: cfgOf(), total: 100 }), /影子模式/);
+  assert.equal(store.calls.length, 0);
+});
+
+test("kill switch 关掉后也不写", async () => {
+  const store = fakeStore();
+  await assert.rejects(
+    () => applyDecisions({ store, decisions: [{ id: "a", action: "archive" }], cfg: cfgOf({ enabled: false, shadow: false }), total: 100 }),
+    /govern.enabled=false/
+  );
+  assert.equal(store.calls.length, 0);
+});
+
+test("超过单批上限整批拒绝，不做一半", async () => {
+  const store = fakeStore();
+  const decisions = Array.from({ length: 6 }, (_, i) => ({ id: `id${i}`, action: "archive" }));
+  await assert.rejects(() => applyDecisions({ store, decisions, cfg: cfgOf({ shadow: false, maxBatch: 5 }), total: 1000 }), /超过上限/);
+  assert.equal(store.calls.length, 0);
+});
+
+test("落地：先备份原状态，再逐条处置，单条失败不拖整批", async () => {
+  const store = fakeStore();
+  store.supersede = async () => {
+    throw new Error("块不在了");
+  };
+  const decisions = [
+    { id: "a", action: "archive", reason: "对话残渣" },
+    { id: "b", action: "supersede", keepId: "keep" },
+  ];
+  const r = await applyDecisions({ store, decisions, cfg: cfgOf({ shadow: false }), total: 100, batchId: "t1" });
+  assert.equal(r.done.length, 1);
+  assert.equal(r.failed.length, 1);
+  assert.ok(existsSync(join(GOVERN_DIR, "backup-t1.json")));
+  const backup = JSON.parse(readFileSync(join(GOVERN_DIR, "backup-t1.json"), "utf8"));
+  assert.equal(backup.items.length, 2);
+  assert.equal(backup.items[0].priorStatus, "current");
+  assert.equal(store.calls[0].kind, "archive");
+  assert.equal(store.calls[0].reason, "对话残渣");
+});

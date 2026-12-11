@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, readdirSync, renameSync, existsSync } from "node:fs";
+import { readFileSync, readdirSync, renameSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { CONFIG_PATH, DEAD_DIR, INBOX_DIR, loadConfig, LOG_PATH, machineId, saveConfig, offsetsOf, loadOffsets } from "../util/config.mjs";
@@ -17,6 +17,9 @@ import { drop, pending, readSession } from "../core/inbox.mjs";
 import { searchEntries } from "../core/search.mjs";
 import { listTopics, listEntries } from "../core/browse.mjs";
 import { findDuplicates, pickPairs } from "../core/dups.mjs";
+import { buildReport, renderMarkdown, applyDecisions, GOVERN_DIR } from "../core/govern.mjs";
+import { hitCounts } from "../core/hits.mjs";
+import { join } from "node:path";
 import { archiveEntries } from "../core/archive.mjs";
 import { emptyText, failureText } from "../core/search-reason.mjs";
 import { remoteSearch, remoteTopics, remoteEntries, remoteArchive } from "../util/remote.mjs";
@@ -57,6 +60,10 @@ const USAGE = `mem —— 把 harness 会话变成思源笔记里的记忆条目
   mem dups [--min 0.75] [--all]   找存量重复条目（只列，不改）
   mem dups --apply [--yes]        把重合最高的那些「旧条目」标成 superseded
                                   （不删块，原文指针保住）
+  mem govern                      存量治理报告：规则提名 + 相似组 + 零命中，不写库
+                                  （--limit --min --days；报告落到 ~/.siyuan-mem/govern/）
+  mem govern --apply <决议.json> --yes
+                                  按模型裁决落地处置；先备份原状态，单批有上限
   mem review [n]                  列最近 n 条，人工扫一眼
   mem show <块id> [--chars N]     回读这条结论对应的原文
   mem mcp [--to URL] [--token T]  起 MCP server（stdio），给 harness 调召回
@@ -576,6 +583,56 @@ async function cmdReview(args) {
   const n = Number(args[0]) || 20;
   const { store } = make();
   console.log(formatHits(await store.review(n)));
+}
+
+/**
+ * 存量治理：出报告 / 落处置。
+ *
+ * 默认只出报告并落盘（json + md），不写库；--apply 才是真的动，且要 --yes。
+ * 三件事按顺序做，不能跳步：先 shadow 看报告准不准，再交给模型裁决出一份
+ * 决议文件，最后按批 apply。apply 之前会自动备份同批条目的原状态。
+ */
+async function cmdGovern(args, flags) {
+  const cfg = loadConfig();
+  const g = cfg.govern ?? {};
+  if (g.enabled === false) throw new Error("govern.enabled=false：治理已停，先改配置再跑");
+
+  if (flags.apply) {
+    const file = typeof flags.apply === "string" ? flags.apply : "";
+    if (!file) throw new Error("--apply 后面要给决议文件（JSON 数组：id / action / keepId / reason）");
+    if (!existsSync(file)) throw new Error(`决议文件不存在：${file}`);
+    const decisions = JSON.parse(readFileSync(file, "utf8"));
+    if (!Array.isArray(decisions) || !decisions.length) throw new Error("决议文件要是非空数组");
+    if (!flags.yes) {
+      console.log(`将处置 ${decisions.length} 条：`);
+      for (const d of decisions.slice(0, 30)) console.log(`  ${d.action} ${d.id}${d.keepId ? ` → ${d.keepId}` : ""}${d.reason ? `（${d.reason}）` : ""}`);
+      console.log("确认请加 --yes。处置前会把原状态和正文摘要备份到 ~/.siyuan-mem/govern/。");
+      return;
+    }
+    const { store } = make();
+    const total = (await store.listCurrent(5000)).length;
+    const r = await applyDecisions({ store, decisions, cfg, total });
+    console.log(`已处置 ${r.done.length} 条，失败 ${r.failed.length} 条。备份：${r.backupPath}`);
+    for (const f of r.failed) console.log(`  失败 ${f.id}：${f.error}`);
+    console.log("撤销：superseded 改回属性即可；archive 用 mem forget --undo <短引用…>（整批恢复）。");
+    return;
+  }
+
+  const { store } = open();
+  const limit = Number(flags.limit) || 5000;
+  const entries = await store.listCurrent(limit);
+  const { queries, per } = hitCounts({ days: Number(g.zeroHitDays ?? 90) });
+  const report = buildReport({ entries, per, queries, cfg });
+
+  const stamp = report.generatedAt.replace(/[:.]/g, "-").slice(0, 19);
+  mkdirSync(GOVERN_DIR, { recursive: true, mode: 0o700 });
+  const json = flags.json ?? join(GOVERN_DIR, `report-${stamp}.json`);
+  const md = flags.md ?? join(GOVERN_DIR, `report-${stamp}.md`);
+  writeFileSync(json, JSON.stringify(report, null, 2) + "\n");
+  writeFileSync(md, renderMarkdown(report) + "\n");
+
+  console.log(renderMarkdown(report));
+  console.log(`\n报告：${md}\n明细：${json}`);
 }
 
 async function cmdRemember(flags, words) {
@@ -1468,6 +1525,8 @@ async function main() {
       return cmdHarness(flags, rest);
     case "dups":
       return cmdDups(rest, flags);
+    case "govern":
+      return cmdGovern(rest, flags);
     case "review":
       return cmdReview(rest);
     case "show":

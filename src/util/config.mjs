@@ -213,6 +213,26 @@ const DEFAULTS = {
      */
     forcePartBytes: 8 * 1024 * 1024,
   },
+  /**
+   * 存量治理。两个默认值合起来是「能算、不能动」：
+   * 检索照记命中、报告照出，但处置一律不落地。
+   *
+   * 顺序不能倒着来：先 shadow 跑几天看报告准不准，再关 shadow 才谈 apply。
+   * 关 shadow 之前就要明白，archive 是可撤销的状态，不是删除。
+   */
+  govern: {
+    /** kill switch：false 时命中不记、治理不出报告、apply 直接拒绝。 */
+    enabled: true,
+    /** 影子模式：true 只出报告不写库。 */
+    shadow: true,
+    /** 零命中判定的窗口。短了会把刚写的条目误判成没人用。 */
+    zeroHitDays: 90,
+    /** 同话题高相似的阈值（对称 Dice）。 */
+    minSimilarity: 0.55,
+    /** 单批处置上限，和占总量的比例一起取小。 */
+    maxBatch: 50,
+    maxRatio: 0.05,
+  },
 };
 
 function deepMerge(base, patch) {

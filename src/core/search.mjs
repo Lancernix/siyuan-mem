@@ -14,6 +14,7 @@ import { normalizeSource } from "../util/source.mjs";
 import { stripRawLink } from "../util/raw.mjs";
 import { STATUSES } from "./store.mjs";
 import { loadEntities, topicNames, findCandidates } from "./entities.mjs";
+import { recordHits } from "./hits.mjs";
 
 const ATTR = {
   hash: "custom-mem-hash",
@@ -520,7 +521,7 @@ export async function searchEntries(opts = {}) {
     const topics = opts.silent ? [] : [...new Set(hits.map((h) => h.entity).filter(Boolean))];
     // 条件是 hits.length 不是 topics.length：没打 entity 的条目命中也要计数，
     // 否则「召回被用过几次」会偏低。
-    if (hits.length && !opts.silent)
+    if (hits.length && !opts.silent) {
       event("memory.hit", {
         q: String(opts.q ?? "").slice(0, 60),
         topics,
@@ -529,6 +530,10 @@ export async function searchEntries(opts = {}) {
         // 混在一起就答不了「这套东西到底有没有被用起来」。
         source: normalizeSource(opts.source),
       });
+      // 同一件事再记一份带条目 id 的：事件里的 topics 只到话题粒度，治理要判
+      // 「这一条还有没有人用」需要条目级的命中。silent 同样不记，理由同上。
+      recordHits({ q: opts.q, source: normalizeSource(opts.source), hits });
+    }
   } catch {
     /* 日志失败不影响检索 */
   }
