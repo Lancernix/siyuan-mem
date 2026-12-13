@@ -67,7 +67,8 @@ const USAGE = `mem —— 把 harness 会话变成思源笔记里的记忆条目
   mem govern --apply <决议.json> --yes
                                   按模型裁决落地处置；先备份原状态，单批默认 8 条
   mem govern --exact              精确重复（D4）落成 supersede 决议文件，不动库
-  mem govern --auto [--dry]       每日自动治理一轮：裁决 + 按批落地 + 召回守卫
+  mem govern --auto [--dry] [--yes]  每日自动治理一轮：裁决 + 按批落地 + 召回守卫
+                                  （shadow=false 时会真改库，要 --yes；--dry 只看决议）
   mem govern --undo <批次号|通配符> [--yes]
                                   按备份整批回放：archive 回原状态、supersede 清指针
                                   带 * ? 时匹配多批，例如 --undo '2026-12-11*'
