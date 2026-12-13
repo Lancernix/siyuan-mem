@@ -445,6 +445,9 @@ export async function serve({ once = false, dry = false, useModel = true, interv
   process.on("exit", release);
 
   let roundNo = 0;
+  // 自动治理跳过的原因只记一次：没有模型时每 10 分钟一行的「跳过」会把日志冲成流水账，
+  // 真要看的失败反而被埋掉。原因变了才再记一行。
+  let lastAutoSkip = "";
   let failures = 0;
   let lastError = null;
 
@@ -478,8 +481,11 @@ export async function serve({ once = false, dry = false, useModel = true, interv
           // 没真跑（没模型、治理被停、配置写错）就不记「今天跑过」：记了就是一整天
           // 静默不治理，而日志里只有一行，第二天才被人发现。
           if (r?.ok === false) {
-            log(`自动治理：跳过（${r.reason ?? "原因未给"}），今天不记完成`);
+            const why = r.reason ?? "原因未给";
+            if (why !== lastAutoSkip) log(`自动治理：跳过（${why}），今天不记完成`);
+            lastAutoSkip = why;
           } else {
+            lastAutoSkip = "";
             markAutoRun({ day: d.day, summary: { decisions: r.decisions ?? 0, applied: r.applied ?? 0, aborted: Boolean(r.aborted), undoFailed: r.undo ? r.undo.failed.length + r.undo.errors.length : 0 } });
             log(
               `自动治理：决议 ${r.decisions ?? 0}，落地 ${r.applied ?? 0}` +

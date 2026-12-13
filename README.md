@@ -365,7 +365,7 @@ claude mcp add siyuan-mem -- npx -y -p siyuan-mem mem-mcp --to https://中心地
 
    自动路径（`mem govern --auto`，serve 每天跑一次，默认 `govern.auto.enabled=false`）自带召回守卫：落地前量一次 `eval/recall-pairs.json` 的正例命中率@5，落地后再量一次，掉超过 `govern.auto.recallDropPct`（默认 3 个百分点）就把**本轮所有批次**整批 `undo`，然后停手。没有评测集时守卫跳过并在日志里写明，不会拿编出来的分数做决定。撤回本身也会失败（块被删、状态又被改过），这时 `applied` 报的是「撤完之后还留在库里的条数」，不是 0，同时在告警条里落一条 `govern.undo`——自动任务报 0 等于把没撤干净的改动藏起来。
 
-   自动路径的几个口径：`maxCandidates` 管的是「一次挑多少条进候选池」，判过的条目在挑之前就排除掉，所以池子不会因为上限被焊死（先截 40 再排除，第 N 天必然「没有新候选」）；影子模式判过的记录会带 `shadow` 标记，真开之后重新裁决一遍（影子只出决议、没落地过，不该算「判过」）；`maxBatch`、`maxPerRun`、`maxCandidates` 写 0 或负数直接报错，不会静默不动或者死循环。
+   自动路径的几个口径：`maxCandidates` 管的是「一次挑多少条进候选池」，判过的条目在挑之前就排除掉，所以池子不会因为上限被焊死（先截 40 再排除，第 N 天必然「没有新候选」）；影子模式判过的记录会带 `shadow` 标记，真开之后重新裁决一遍（影子只出决议、没落地过，不该算「判过」），`--dry` 同理；`maxBatch`、`maxPerRun`、`maxCandidates` 写 0 或负数直接报错，不会静默不动或者死循环。
 
 条目级的「有没有人用」靠检索命中 sidecar（`~/.siyuan-mem/hits/<日期>.jsonl`）：一行一次检索，只记按排名排好的块 id。原来的 `memory.hit` 事件只到话题粒度，答不出「这一条从写完就没人用过」。评测查询（`silent`）不记，否则题库跑一遍会把零命中这个信号冲淡。
 

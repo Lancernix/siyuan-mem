@@ -22,6 +22,7 @@ import {
   candidatesOf,
   judgeCandidates,
   loadJudged,
+  localStamp,
   undoBatch,
 } from "./govern.mjs";
 import { hitCounts } from "./hits.mjs";
@@ -113,28 +114,34 @@ export async function runAutoGovern({ store, cfg = {}, dry = false, log = () => 
   if (!hasModel(cfg)) return { ok: false, reason: "没有可用模型", candidates: 0, decisions: 0, applied: 0 };
 
   const shadow = g.shadow !== false;
+  // --dry 和影子模式一样：都只是预演，一条库都不写。所以 judged 记录也得带上标记，
+  // 否则「先 --dry 看一遍再真跑」这一遍真跑会发现自己「没有新候选」——预演把候选吃掉了。
+  const preview = shadow || dry;
   const { queries, per } = hitCounts({ days: Number(g.zeroHitDays ?? 90) });
   const entries = await store.listCurrent(5000);
   const report = buildReport({ entries, per, queries, cfg });
 
-  // 判过的不再送模型，但排除要在截断之前：影子模式留下的记录不算「判过」——
+  // 判过的不再送模型，但排除要在截断之前：影子模式/--dry 留下的记录不算「判过」——
   // 那些结论一条都没落地，真开的第一天不该因为预热过就「没有新候选」。
-  const judged = loadJudged({ includeShadow: shadow });
+  const judged = loadJudged({ includeShadow: preview });
   const all = candidatesOf(report, { limit: maxCandidates, exclude: judged });
   if (!all.length) return { ok: true, reason: "没有新候选", candidates: 0, decisions: 0, applied: 0 };
 
   const take = all.slice(0, maxPerRun);
   log(`候选 ${all.length} 条，本轮判 ${take.length} 条`);
   const judgedRes = await judgeCandidates({ cfg, items: take, ...(judge ? { chat: judge } : {}) });
-  appendJudged(judgedRes.verdicts.map((v) => ({ key: v.key, action: v.action, verdict: v.verdict ?? "", ...(shadow ? { shadow: true } : {}) })));
+  appendJudged(judgedRes.verdicts.map((v) => ({ key: v.key, action: v.action, verdict: v.verdict ?? "", ...(preview ? { shadow: true } : {}) })));
 
   const verdicts = judgedRes.verdicts.filter((v) => v.action !== "none");
   // 总库 5% 封顶：自动路径没人盯着，配额只能比手动更紧。
   const cap = Math.min(maxPerRun, Math.max(1, Math.floor(entries.length * Number(g.maxRatio ?? 0.05))));
   const decisions = verdicts.slice(0, cap);
-  const stamp = new Date(now).toISOString().replace(/[:.]/g, "-").slice(0, 19);
-  const file = join(GOVERN_DIR, `decisions-auto-${stamp}.json`);
+  // 文件名和批次号一个口径，都用本地时间：凌晨那轮按 UTC 会落到前一天的文件名上，
+  // 人按日期找「今天那份决议」时找不到。
   mkdirSync(GOVERN_DIR, { recursive: true, mode: 0o700 });
+  const stem = join(GOVERN_DIR, `decisions-auto-${localStamp(now)}`);
+  let file = `${stem}.json`;
+  for (let n = 2; existsSync(file); n++) file = `${stem}-${n}.json`;
   // 文件里只放本轮真的会落地的那些：写全量 verdicts 的话，人拿这份文件手改一遍
   // 就会绕过 5% 封顶，自动和手动两边对不上。
   writeFileSync(file, JSON.stringify(decisions, null, 2) + "\n");
@@ -147,7 +154,7 @@ export async function runAutoGovern({ store, cfg = {}, dry = false, log = () => 
   }
 
   // 影子模式或 --dry：只落决议文件，一行库都不动。
-  if (shadow || dry) {
+  if (preview) {
     result.shadow = true;
     event("govern.auto", { shadow: true, decisions: decisions.length, file });
     log(`影子模式：${decisions.length} 条决议已落 ${file}，未写库`);
@@ -211,6 +218,11 @@ export async function runAutoGovern({ store, cfg = {}, dry = false, log = () => 
         return result;
       }
       log(`召回 ${(base.ratio * 100).toFixed(1)}% → ${(after.ratio * 100).toFixed(1)}%（变化 ${(-dropPct).toFixed(2)} 个百分点）`);
+    } else {
+      // 基线量到了、落地后量不到（评测集被删、JSON 坏了）：守卫这一轮等于没跑，
+      // 得说出来——不然「有守卫」是个错觉。
+      log("落地后量不到召回（评测集读不出来），本轮守卫未生效，库已按决议改过");
+      result.needsAttention = true;
     }
   } else {
     log("没有可用的评测集，本轮跳过召回守卫");

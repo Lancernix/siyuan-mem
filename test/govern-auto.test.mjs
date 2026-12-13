@@ -354,3 +354,29 @@ test("批次号用本地日：凌晨跑的那批能被 --undo 2026-12-13* 撤到
   assert.ok(listBatches({ pattern: "2026-12-13*" }).some((b) => b.batchId === r.batchId));
   assert.equal(listBatches({ pattern: "2026-12-12*" }).some((b) => b.batchId === r.batchId), false);
 });
+
+test("--dry 预演不消耗候选：真跑时同样这批还要判", async () => {
+  const entries = pairEntries(8, "dryflip");
+  const store = fakeStore(entries);
+  const cfg = cfgOf({ shadow: false });
+  const dryRun = await runAutoGovern({ store, cfg, dry: true, judge: judgeDifferent, now: Date.parse("2026-12-06T04:00:00+08:00") });
+  assert.equal(dryRun.judged, 8);
+  assert.equal(store.calls.length, 0, "预演一行库都不该动");
+  assert.ok(dryRun.file.includes("2026-12-06"), `决议文件名该按本地日，实际 ${dryRun.file}`);
+  const realRun = await runAutoGovern({ store, cfg, judge: judgeDifferent, now: Date.parse("2026-12-06T05:00:00+08:00") });
+  assert.equal(realRun.reason, undefined);
+  assert.equal(realRun.judged, 8, "--dry 判过的条目在真跑时应该重新裁决");
+});
+
+test("同一毫秒落两批不会互相顶掉备份", async () => {
+  const now = Date.parse("2026-12-07T04:00:00+08:00");
+  const store = fakeStore([
+    { id: "col1", entity: "e", date: "2026-11-01", text: "第一条要归档的正文，讲的是备份文件撞名" },
+    { id: "col2", entity: "e", date: "2026-11-01", text: "第二条要归档的正文，讲的是备份文件撞名" },
+  ]);
+  const cfg = cfgOf({});
+  const a = await applyDecisions({ store, decisions: [{ id: "col1", action: "archive" }], cfg, total: 100, now });
+  const b = await applyDecisions({ store, decisions: [{ id: "col2", action: "archive" }], cfg, total: 100, now });
+  assert.notEqual(a.batchId, b.batchId);
+  assert.ok(existsSync(a.backupPath) && existsSync(b.backupPath), "两批的备份都得留着，否则 undo 只能撤一半");
+});

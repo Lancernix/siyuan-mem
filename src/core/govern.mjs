@@ -617,7 +617,13 @@ export async function applyDecisions({ store, decisions = [], cfg = {}, total = 
 
   if (plan.length > cap) throw new Error(`这批 ${plan.length} 条超过上限 ${cap} 条（maxBatch=${maxBatch}，maxRatio=${maxRatio}）`);
 
-  const id = batchId ?? localStamp(now);
+  let id = batchId ?? localStamp(now);
+  if (!batchId) {
+    // 同毫秒落两批（脚本连调、一轮拆两批几乎没有等待）会写进同一个备份文件：
+    // 后一批把前一批的备份顶掉，undo 只能撤回一半，而且看不出少了什么。撞了就加序号。
+    const base = id;
+    for (let n = 2; existsSync(join(GOVERN_DIR, `backup-${id}.json`)); n++) id = `${base}-${n}`;
+  }
   mkdirSync(GOVERN_DIR, { recursive: true, mode: 0o700 });
 
   // 先备份再动。备份要带上正文摘要和当时的状态：撤销的时候需要知道「原来是
