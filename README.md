@@ -363,7 +363,9 @@ claude mcp add siyuan-mem -- npx -y -p siyuan-mem mem-mcp --to https://中心地
 
    单批上限为什么是 8 不是 50：实测 50 条 archive 一次调用，思源内核写到第 9 条退出重启（exit 0，非 Docker OOM，宿主机 1.9GB 内存）。上限管的是「一次调用」，业务批再大由脚本拆成多次调用。
 
-   自动路径（`mem govern --auto`，serve 每天跑一次，默认 `govern.auto.enabled=false`）自带召回守卫：落地前量一次 `eval/recall-pairs.json` 的正例命中率@5，落地后再量一次，掉超过 `govern.auto.recallDropPct`（默认 3 个百分点）就把**本轮所有批次**整批 `undo`，然后停手。没有评测集时守卫跳过并在日志里写明，不会拿编出来的分数做决定。
+   自动路径（`mem govern --auto`，serve 每天跑一次，默认 `govern.auto.enabled=false`）自带召回守卫：落地前量一次 `eval/recall-pairs.json` 的正例命中率@5，落地后再量一次，掉超过 `govern.auto.recallDropPct`（默认 3 个百分点）就把**本轮所有批次**整批 `undo`，然后停手。没有评测集时守卫跳过并在日志里写明，不会拿编出来的分数做决定。撤回本身也会失败（块被删、状态又被改过），这时 `applied` 报的是「撤完之后还留在库里的条数」，不是 0，同时在告警条里落一条 `govern.undo`——自动任务报 0 等于把没撤干净的改动藏起来。
+
+   自动路径的几个口径：`maxCandidates` 管的是「一次挑多少条进候选池」，判过的条目在挑之前就排除掉，所以池子不会因为上限被焊死（先截 40 再排除，第 N 天必然「没有新候选」）；影子模式判过的记录会带 `shadow` 标记，真开之后重新裁决一遍（影子只出决议、没落地过，不该算「判过」）；`maxBatch`、`maxPerRun`、`maxCandidates` 写 0 或负数直接报错，不会静默不动或者死循环。
 
 条目级的「有没有人用」靠检索命中 sidecar（`~/.siyuan-mem/hits/<日期>.jsonl`）：一行一次检索，只记按排名排好的块 id。原来的 `memory.hit` 事件只到话题粒度，答不出「这一条从写完就没人用过」。评测查询（`silent`）不记，否则题库跑一遍会把零命中这个信号冲淡。
 
@@ -375,9 +377,11 @@ mem govern --judge 24           # 把候选交给模型裁决，产出决议文�
 mem govern --exact              # D4 精确重复直接生成 supersede 决议文件（按 8 条拆批）
 mem govern --apply 决议.json --yes   # 关掉 shadow 之后才谈得上落地
 mem govern --undo <批次号> --yes     # 按备份整批撤回（先不带 --yes 干跑）
-mem govern --undo '2026-12-11*' --yes  # 通配匹配多批，一次撤完
+mem govern --undo '2026-12-11*' --yes  # 通配匹配多批，一次撤完（批次号与备份里的落地时间都按本地日比）
 mem govern --auto --dry              # 每日自动治理跑一轮（--dry 到决议为止）
 ```
+
+批次号是本地时间（`2026-12-13T04-00-00-123`），不是 UTC：默认凌晨 4 点那轮在 UTC 里还是前一天，用 UTC 会让 `--undo '2026-12-13*'` 漏掉当天那批、又把前一天那批带进来。备份里的 `at` 仍然写 ISO，跨时区对表用。
 
 ### 回流：agent 读过库之后写的总结
 

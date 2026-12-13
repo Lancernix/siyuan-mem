@@ -13,7 +13,7 @@ import { join } from "node:path";
 process.env.HOME = mkdtempSync(join(tmpdir(), "mem-auto-"));
 
 const { recallAt5, runAutoGovern, dueAuto, markAutoRun, readAutoState } = await import("../src/core/govern-auto.mjs");
-const { GOVERN_DIR, globToRegExp, listBatches, undoBatches } = await import("../src/core/govern.mjs");
+const { GOVERN_DIR, applyDecisions, globToRegExp, listBatches, undoBatches } = await import("../src/core/govern.mjs");
 
 // 自动路径会先查 hasModel：给一份形态完整的模型配置，走查的是链路解析而不是网络。
 const cfgOf = (over = {}, auto = {}) => ({
@@ -251,4 +251,106 @@ test("多批撤销的改动数按条目去重，同一批条目出现两次不�
   const r = await undoBatches({ store, pattern: "dup-*", dry: true });
   assert.equal(r.batches.length, 2);
   assert.equal(r.changed, 2, "same 只算一次，加上 only 一共 2 条");
+});
+
+/* ---------- 第二轮审查补的护栏 ---------- */
+
+// 造 n 组两两正文相同的条目：每组刚好一对相似候选，够喂多轮。
+function pairEntries(n, tag) {
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const text = `${tag} 第 ${i} 件事的完整写法，讲的是端口 ${7000 + i} 和认证方式`;
+    out.push({ id: `${tag}k${i}`, entity: `话题${tag}${i}`, date: "2026-11-01", text });
+    out.push({ id: `${tag}d${i}`, entity: `话题${tag}${i}`, date: "2026-11-02", text });
+  }
+  return out;
+}
+
+// 成对题一律判「不同」：只消耗裁决名额，不产生决议，方便只看「今天还能不能前进」。
+const judgeDifferent = async (cfg, { messages }) => {
+  const body = messages[1].content;
+  const n = (body.match(/^## \d+ /gm) || []).length;
+  return { text: JSON.stringify({ verdicts: Array.from({ length: n }, (_, k) => ({ i: k + 1, verdict: "different", why: "不动" })) }) };
+};
+
+test("候选不会因为上限截断而饿死：每天都有新候选可判", async () => {
+  const entries = pairEntries(60, "starve");
+  const store = fakeStore(entries);
+  const cfg = cfgOf({}, { maxCandidates: 10, maxPerRun: 8 });
+  const seen = [];
+  for (let d = 1; d <= 4; d++) {
+    const r = await runAutoGovern({ store, cfg, judge: judgeDifferent, now: Date.parse(`2026-12-0${d}T04:00:00+08:00`) });
+    seen.push(r.judged ?? 0);
+    assert.notEqual(r.reason, "没有新候选", `第 ${d} 天不该已经没有新候选（库里有 60 对，只判过 ${seen.reduce((a, b) => a + b, 0)} 条）`);
+  }
+  assert.deepEqual(seen, [8, 8, 8, 8], "候选上限 10 只该限制「一次看多少」，不该限制「总共能看多少」");
+});
+
+test("maxBatch 写成 0 直接报错，不会把主循环卡死", async () => {
+  const entries = pairEntries(3, "guarded");
+  const store = fakeStore(entries);
+  await assert.rejects(
+    () => runAutoGovern({ store, cfg: cfgOf({ maxBatch: 0 }), judge: judgeDifferent }),
+    /maxBatch 必须是正整数/
+  );
+  await assert.rejects(
+    () => runAutoGovern({ store, cfg: cfgOf({}, { maxPerRun: 0 }), judge: judgeDifferent }),
+    /maxPerRun 必须是正整数/
+  );
+});
+
+test("影子模式判过的条目，真开了还会再判一遍（影子只是预演）", async () => {
+  const entries = pairEntries(8, "shadowflip");
+  const store = fakeStore(entries);
+  const judge = async (cfg, { messages }) => {
+    const n = (messages[1].content.match(/^## \d+ /gm) || []).length;
+    return { text: JSON.stringify({ verdicts: Array.from({ length: n }, (_, k) => ({ i: k + 1, verdict: "different", why: "不动" })) }) };
+  };
+  const shadowRun = await runAutoGovern({ store, cfg: cfgOf({ shadow: true }, { maxPerRun: 8 }), judge, now: Date.parse("2026-12-05T04:00:00+08:00") });
+  assert.equal(shadowRun.judged, 8);
+  assert.equal(store.calls.length, 0);
+  // 同一天把 shadow 关掉：这批条目没落地过，应该重新过模型，而不是「没有新候选」
+  const realRun = await runAutoGovern({ store, cfg: cfgOf({ shadow: false }, { maxPerRun: 8 }), judge, now: Date.parse("2026-12-05T05:00:00+08:00") });
+  assert.equal(realRun.reason, undefined);
+  assert.equal(realRun.judged, 8, "影子判过的条目在真跑时应该重新裁决");
+});
+
+test("撤回失败不吞：applied 保留残留数、报警、标 needsAttention", async () => {
+  writePairs([
+    { q: "a", expect: ["k9"] },
+    { q: "b", expect: ["k9"] },
+    { q: "c", expect: ["k9"] },
+    { q: "d", expect: ["k9"] },
+  ]);
+  const entries = [
+    { id: "k9", entity: "话题", date: "2026-11-01", text: "同一件事实的完整写法，讲的是撤回失败和告警" },
+    { id: "d9", entity: "话题", date: "2026-11-02", text: "同一件事实的完整写法，讲的是撤回失败和告警" },
+  ];
+  const store = fakeStore(entries);
+  // 库里撤不动了：restore / unsupersede 都抛错
+  store.restore = async () => {
+    throw new Error("思源 500");
+  };
+  store.unsupersede = async () => {
+    throw new Error("思源 500");
+  };
+  const judge = async () => ({ text: JSON.stringify({ verdicts: [{ i: 1, verdict: "same", keep: "1", why: "同一条" }] }) });
+  let call = 0;
+  const search = async () => (++call <= 4 ? { hits: [{ id: "k9" }] } : { hits: [{ id: "zzz" }] });
+  const r = await runAutoGovern({ store, cfg: cfgOf({}, { recallDropPct: 3, evalPath: pairsFile }), judge, search });
+  assert.equal(r.aborted, true);
+  assert.equal(r.applied, 1, "撤不回来就还是 1 条留在库里，不能报 0");
+  assert.equal(r.needsAttention, true);
+  assert.equal(r.undo.failed.length + r.undo.errors.length, 1);
+  const { alerts } = await import("../src/core/alerts.mjs");
+  assert.ok(alerts().some((a) => a.kind === "govern.undo"), "撤不干净要落到告警里，不能只在日志里过一句");
+});
+
+test("批次号用本地日：凌晨跑的那批能被 --undo 2026-12-13* 撤到", async () => {
+  const now = Date.parse("2026-12-13T04:00:00+08:00");
+  const store = fakeStore([{ id: "nat1", entity: "e", date: "2026-11-01", text: "一条要归档的正文，讲的是本地日批次号" }]);
+  const r = await applyDecisions({ store, decisions: [{ id: "nat1", action: "archive" }], cfg: cfgOf({}), total: 100, now });
+  assert.ok(r.batchId.startsWith("2026-12-13T"), `批次号该是本地日，实际 ${r.batchId}`);
+  assert.ok(listBatches({ pattern: "2026-12-13*" }).some((b) => b.batchId === r.batchId));
+  assert.equal(listBatches({ pattern: "2026-12-12*" }).some((b) => b.batchId === r.batchId), false);
 });

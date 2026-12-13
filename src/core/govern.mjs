@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { HOME_DIR } from "../util/config.mjs";
 import { hashOf } from "./store.mjs";
 import { bigrams } from "./dups.mjs";
-import { event } from "../util/log.mjs";
+import { dayOf, event } from "../util/log.mjs";
 
 /* ---------- 第一层：确定性规则（只提名） ---------- */
 
@@ -381,14 +381,23 @@ export function itemKey(it) {
   return it.kind === "pair" ? `${it.keep.id}|${it.drop.id}` : `solo|${it.id}`;
 }
 
-export function loadJudged() {
+/**
+ * 已经裁决过的条目。
+ *
+ * `includeShadow=false` 时跳过影子模式留下的记录：影子只出决议不写库，那些结论
+ * 一条都没落地过。真开之后如果还把它们当「判过」，第一天就会是「没有新候选」，
+ * 人只能去手改决议文件——把影子当预热用的人正好被自己的预热挡住。
+ */
+export function loadJudged({ includeShadow = true } = {}) {
   const out = new Set();
   if (!existsSync(JUDGED_PATH)) return out;
   for (const line of readFileSync(JUDGED_PATH, "utf8").split("\n")) {
     if (!line.trim()) continue;
     try {
       const rec = JSON.parse(line);
-      if (rec?.key) out.add(rec.key);
+      if (!rec?.key) continue;
+      if (!includeShadow && rec.shadow) continue;
+      out.add(rec.key);
     } catch {
       /* 坏行跳过 */
     }
@@ -428,14 +437,27 @@ export function renderJudgeItems(items) {
  * 2406 条零命中时，题面里一条残渣都没有）。改成加权轮转：每轮先取 2 条成对、
  * 每个单条组各 1 条，谁都不会被饿死。
  */
-export function candidatesOf(report, { limit = 12 } = {}) {
-  // limit: 0 的意思是「一条都不要」，不能用 `Number(0) || 12` 兜成 12。
+/**
+ * 从报告里挑候选。
+ *
+ * 两条容易写错的边界：
+ *  - limit 0 就是「一条都不要」，不能用 `Number(0) || 12` 兜成 12；
+ *  - exclude 必须在上限之前生效。先截 40 再排除「判过的」，一天天排除下去，
+ *    第 N 天池子里全是判过的，`fresh` 空掉，人看到的是「没有新候选」——像是库
+ *    治理干净了，其实后 80 条候选永远没被人看过一眼。所以先按 exclude 过滤，
+ *    再从干净的池子里轮转着取 limit 条。
+ */
+export function candidatesOf(report, { limit = 12, exclude } = {}) {
   const want = limit === undefined || limit === null ? 12 : Number(limit);
   const cap = Number.isFinite(want) ? Math.max(0, Math.floor(want)) : 12;
-  const pairs = (report.similar ?? []).map((p) => ({ kind: "pair", entity: p.entity, keep: p.keep, drop: p.drop, sim: p.sim }));
-  const d1 = (report.rules?.D1?.items ?? []).map((it) => ({ kind: "single", rule: "D1", id: it.id, entity: it.entity, text: it.text }));
-  const d3 = (report.rules?.D3?.items ?? []).map((it) => ({ kind: "single", rule: "D3", id: it.id, entity: it.entity, text: it.text }));
-  const zero = (Array.isArray(report.zeroHit) ? report.zeroHit : []).map((it) => ({ kind: "single", rule: "B", id: it.id, entity: it.entity, text: String(it.text ?? ""), hits: it.hits, last: it.last }));
+  const skip = exclude instanceof Set ? exclude : null;
+  const keep = (it) => !skip || !skip.has(itemKey(it));
+  const pairs = (report.similar ?? []).map((p) => ({ kind: "pair", entity: p.entity, keep: p.keep, drop: p.drop, sim: p.sim })).filter(keep);
+  const d1 = (report.rules?.D1?.items ?? []).map((it) => ({ kind: "single", rule: "D1", id: it.id, entity: it.entity, text: it.text })).filter(keep);
+  const d3 = (report.rules?.D3?.items ?? []).map((it) => ({ kind: "single", rule: "D3", id: it.id, entity: it.entity, text: it.text })).filter(keep);
+  const zero = (Array.isArray(report.zeroHit) ? report.zeroHit : [])
+    .map((it) => ({ kind: "single", rule: "B", id: it.id, entity: it.entity, text: String(it.text ?? ""), hits: it.hits, last: it.last }))
+    .filter(keep);
 
   const out = [];
   const cursor = { pair: 0, d1: 0, d3: 0, b: 0 };
@@ -528,6 +550,21 @@ export async function judgeCandidates({ cfg, items = [], chunkSize = 4, chat }) 
 
 export const GOVERN_DIR = join(HOME_DIR, "govern");
 
+const pad2 = (n) => String(n).padStart(2, "0");
+
+/**
+ * 批次号用本地时间，不用 UTC。
+ *
+ * 之前的批次号是 ISO（UTC）：默认凌晨 4 点那轮在 UTC 里还是前一天，于是
+ * `mem govern --undo '2026-12-13*'` 撤不到当天跑的那批，反而能匹配到前一天那批
+ * 的号——「按日期把那天动过的全撤回」这个最自然的用法正好指错方向。
+ * 备份里的 at 仍然写 ISO（跨时区对表用），批次号老实用本地日，和 dueAuto 一个口径。
+ */
+export function localStamp(now = Date.now()) {
+  const d = new Date(now);
+  return `${dayOf(d)}T${pad2(d.getHours())}-${pad2(d.getMinutes())}-${pad2(d.getSeconds())}-${String(d.getMilliseconds()).padStart(3, "0")}`;
+}
+
 /**
  * 把一批裁决落地。
  *
@@ -580,7 +617,7 @@ export async function applyDecisions({ store, decisions = [], cfg = {}, total = 
 
   if (plan.length > cap) throw new Error(`这批 ${plan.length} 条超过上限 ${cap} 条（maxBatch=${maxBatch}，maxRatio=${maxRatio}）`);
 
-  const id = batchId ?? new Date(now).toISOString().replace(/[:.]/g, "-");
+  const id = batchId ?? localStamp(now);
   mkdirSync(GOVERN_DIR, { recursive: true, mode: 0o700 });
 
   // 先备份再动。备份要带上正文摘要和当时的状态：撤销的时候需要知道「原来是
@@ -671,15 +708,17 @@ export function listBatches({ pattern, dir = GOVERN_DIR } = {}) {
       } catch {
         /* 坏备份照样能被批次号匹配到 */
       }
-      return { batchId, path, at, runAt };
+      return { batchId, path, at, runAt, runDay: runAt ? dayOf(new Date(runAt)) : "" };
     })
     .sort((a, b) => a.at - b.at);
   if (!pattern) return rows;
   const re = globToRegExp(pattern);
   // 批次号不一定是日期：脚本自己传的 batchId（rack-1、t1）也存在。所以「2026-12-11*」
   // 除了匹配批次号，还要匹配备份里记的落地时间——按日期撤「那天动过的所有批次」是
-  // 最自然的用法，不该因为批次号长得不像时间就漏掉。
-  return rows.filter((r) => re.test(r.batchId) || (r.runAt && re.test(r.runAt)));
+  // 最自然的用法，不该因为批次号长得不像时间就漏掉。落地时间按「本地日」比，不按
+  // UTC 原文比：凌晨 4 点那轮在 UTC 里还是前一天，按 UTC 匹配会漏掉当天那批、又把
+  // 前一天那批带进来——「按日期撤那天」正好指错一天。
+  return rows.filter((r) => re.test(r.batchId) || (r.runDay && re.test(r.runDay)));
 }
 
 /**
