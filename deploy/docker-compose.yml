@@ -9,7 +9,9 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
-    image: siyuan-mem:0.1.0
+    # 镜像标签跟着发布版本走，别写死：之前仓库里写 0.1.0、服务器上手改成 0.2.2，
+    # 说的是不是同一份代码只能靠人记。部署时在 deploy/.env 里写 MEM_IMAGE_TAG=0.2.7。
+    image: siyuan-mem:${MEM_IMAGE_TAG:-0.2.7}
     container_name: siyuan-mem
     restart: unless-stopped
     environment:
@@ -33,7 +35,9 @@ services:
   #   docker compose --profile panel up -d
   panel:
     profiles: ["panel"]
-    image: siyuan-mem:0.1.0
+    # 镜像标签跟着发布版本走，别写死：之前仓库里写 0.1.0、服务器上手改成 0.2.2，
+    # 说的是不是同一份代码只能靠人记。部署时在 deploy/.env 里写 MEM_IMAGE_TAG=0.2.7。
+    image: siyuan-mem:${MEM_IMAGE_TAG:-0.2.7}
     container_name: siyuan-mem-panel
     restart: unless-stopped
     environment:

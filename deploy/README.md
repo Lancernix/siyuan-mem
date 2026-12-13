@@ -60,7 +60,13 @@ openssl rand -base64 24
 ## 3. 起容器，建库
 
 ```bash
+# 升级时先写死这次要跑的版本：镜像标签跟着 tag 走，别让「仓库写 0.1.0、机器上跑 0.2.2」
+# 这种事再发生一次。deploy/.env 里加一行：
+#   MEM_IMAGE_TAG=0.2.7
 SIYUAN_NET=<上一步查到的网络名> docker compose up -d --build
+
+# 面板是 profile 起来的，同一次升级要带 --profile，否则它还挂在旧镜像上
+docker compose --profile panel up -d
 
 # 能看到思源版本和条目数，说明连通了
 docker compose exec mem node /app/src/cli/cli.mjs status
