@@ -363,7 +363,7 @@ claude mcp add siyuan-mem -- npx -y -p siyuan-mem mem-mcp --to https://中心地
 
    单批上限为什么是 8 不是 50：实测 50 条 archive 一次调用，思源内核写到第 9 条退出重启（exit 0，非 Docker OOM，宿主机 1.9GB 内存）。上限管的是「一次调用」，业务批再大由脚本拆成多次调用。
 
-   自动路径（`mem govern --auto`，serve 每天跑一次，默认 `govern.auto.enabled=false`）自带召回守卫：落地前量一次 `eval/recall-pairs.json` 的正例命中率@5，落地后再量一次，掉超过 `govern.auto.recallDropPct`（默认 3 个百分点）就把**本轮所有批次**整批 `undo`，然后停手。没有评测集时**自动路径不落地**——只出决议文件并在告警里留一条，不会拿编出来的分数做决定，也不在没有兜底的情况下无人值守改库（要强开得显式写 `govern.auto.allowNoEval=true`）。`mem govern --auto` 在 `shadow=false` 时要加 `--yes`，和 `--apply` 一个规矩。撤回本身也会失败（块被删、状态又被改过），这时 `applied` 报的是「撤完之后还留在库里的条数」，不是 0，同时在告警条里落一条 `govern.undo`——自动任务报 0 等于把没撤干净的改动藏起来。
+   自动路径（`mem govern --auto`，serve 每天跑一次，默认 `govern.auto.enabled=false`）自带召回守卫：落地前量一次 `eval/recall-pairs.json` 的正例命中率@5，落地后再量一次，掉超过 `govern.auto.recallDropPct`（默认 3 个百分点）就把**本轮所有批次**整批 `undo`，然后停手。没有评测集时**自动路径不落地**——只出决议文件并在告警里留一条，不会拿编出来的分数做决定，也不在没有兜底的情况下无人值守改库（要强开得显式写 `govern.auto.allowNoEval=true`）。`mem govern --auto` 在 `shadow=false` 时要加 `--yes`，和 `--apply` 一个规矩；`--dry` 是预演，不用确认。缺评测集时那批候选会被记成「判过但没落地」，补上评测集后自动重新裁决，不用手动 apply 决议文件。撤回本身也会失败（块被删、状态又被改过），这时 `applied` 报的是「撤完之后还留在库里的条数」，不是 0，同时在告警条里落一条 `govern.undo`——自动任务报 0 等于把没撤干净的改动藏起来。
 
    自动路径的几个口径：`maxCandidates` 管的是「一次挑多少条进候选池」，判过的条目在挑之前就排除掉，所以池子不会因为上限被焊死（先截 40 再排除，第 N 天必然「没有新候选」）；影子模式判过的记录会带 `shadow` 标记，真开之后重新裁决一遍（影子只出决议、没落地过，不该算「判过」），`--dry` 同理；`maxBatch`、`maxPerRun`、`maxCandidates` 写 0 或负数直接报错，不会静默不动或者死循环。
 

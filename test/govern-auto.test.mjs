@@ -307,11 +307,11 @@ test("影子模式判过的条目，真开了还会再判一遍（影子只是�
     const n = (messages[1].content.match(/^## \d+ /gm) || []).length;
     return { text: JSON.stringify({ verdicts: Array.from({ length: n }, (_, k) => ({ i: k + 1, verdict: "different", why: "不动" })) }) };
   };
-  const shadowRun = await runAutoGovern({ store, cfg: cfgOf({ shadow: true }, { maxPerRun: 8 }), judge, now: Date.parse("2026-12-05T04:00:00+08:00") });
+  const shadowRun = await runAutoGovern({ store, cfg: cfgOf({ shadow: true }, { maxPerRun: 8, allowNoEval: true }), judge, now: Date.parse("2026-12-05T04:00:00+08:00") });
   assert.equal(shadowRun.judged, 8);
   assert.equal(store.calls.length, 0);
   // 同一天把 shadow 关掉：这批条目没落地过，应该重新过模型，而不是「没有新候选」
-  const realRun = await runAutoGovern({ store, cfg: cfgOf({ shadow: false }, { maxPerRun: 8 }), judge, now: Date.parse("2026-12-05T05:00:00+08:00") });
+  const realRun = await runAutoGovern({ store, cfg: cfgOf({ shadow: false }, { maxPerRun: 8, allowNoEval: true }), judge, now: Date.parse("2026-12-05T05:00:00+08:00") });
   assert.equal(realRun.reason, undefined);
   assert.equal(realRun.judged, 8, "影子判过的条目在真跑时应该重新裁决");
 });
@@ -359,7 +359,7 @@ test("批次号用本地日：凌晨跑的那批能被 --undo 2026-12-13* 撤到
 test("--dry 预演不消耗候选：真跑时同样这批还要判", async () => {
   const entries = pairEntries(8, "dryflip");
   const store = fakeStore(entries);
-  const cfg = cfgOf({ shadow: false });
+  const cfg = cfgOf({ shadow: false }, { allowNoEval: true });
   const dryRun = await runAutoGovern({ store, cfg, dry: true, judge: judgeDifferent, now: Date.parse("2026-12-06T04:00:00+08:00") });
   assert.equal(dryRun.judged, 8);
   assert.equal(store.calls.length, 0, "预演一行库都不该动");
@@ -397,4 +397,13 @@ test("没有评测集：自动路径只出决议，不落地", async () => {
   assert.equal(r.needsAttention, true);
   assert.match(r.reason, /没有可用的评测集/);
   assert.ok(existsSync(r.file));
+  const { alerts } = await import("../src/core/alerts.mjs");
+  assert.ok(alerts().some((a) => a.kind === "govern.guard"), "关键拒绝原因要进告警条，不能只写日志");
+
+  // 这批候选没落地，所以不算「判过」：补上评测集之后要重新裁决，而不是永远卡住
+  writeFileSync(join(GOVERN_DIR, "nope-no-eval.json"), JSON.stringify([{ q: "a", expect: ["x"] }]));
+  const r2 = await runAutoGovern({ store, cfg: cfgOf({}, { evalPath: join(GOVERN_DIR, "nope-no-eval.json") }), judge });
+  assert.equal(r2.reason, undefined);
+  assert.equal(r2.judged, 6, "缺评测集时判过但没落地的候选，补上评测集后要重判");
+  assert.ok(r2.applied > 0, "这回守卫可用，应该真的落地");
 });

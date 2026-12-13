@@ -656,18 +656,22 @@ async function cmdGovern(args, flags) {
   }
 
   if (flags.auto) {
-    if (!hasModel(cfg)) throw new Error("还没配模型：自动治理要调模型裁决");
     // 和 --apply 对齐：会写库的那条路必须有人明确点头。默认 shadow=true 时 --auto 只是
     // 出决议，不用确认；shadow 关掉之后一条都不确认就改最多 24 条，这个不对称得补上。
-    if (g.shadow === false && !flags.yes) {
-      throw new Error("govern.shadow=false：这条命令会真的改库，确认请加 --yes（只想看决议就先 --dry）");
+    // 确认门放在模型检查之前：先问「你确定吗」，再决定要不要花调用。
+    // --dry 是预演（不写库），不该要确认——上一版就是这里把 --dry 一起挡住，而错误
+    // 信息还在建议用户加 --dry，自己堵死自己。
+    if (g.shadow === false && !flags.dry && !flags.yes) {
+      throw new Error("govern.shadow=false：这条命令会真的改库，确认请加 --yes；只想看这轮会动什么就加 --dry（预演，不写库）");
     }
+    if (!hasModel(cfg)) throw new Error("还没配模型：自动治理要调模型裁决");
     const { store } = make();
     const r = await runAutoGovern({ store, cfg, dry: Boolean(flags.dry), log: (m) => console.log("  " + m) });
     console.log("");
     console.log(`候选 ${r.candidates ?? 0}，裁决 ${r.judged ?? 0} 题，决议 ${r.decisions ?? 0} 条，落地 ${r.applied ?? 0} 条`);
     if (r.file) console.log(`决议文件：${r.file}`);
     if (r.shadow) console.log("影子模式：只出决议，没写库。关掉 govern.shadow 后同样的命令会落地。");
+    if (r.reason) console.log(`说明：${r.reason}`);
     if (r.aborted) console.log(`召回下降 ${r.recallDropPct}% 超过阈值，本轮已整批撤回。`);
     else if (r.recallDropPct != null) console.log(`召回 ${(r.recallBefore * 100).toFixed(1)}% → ${(r.recallAfter * 100).toFixed(1)}%`);
     return;

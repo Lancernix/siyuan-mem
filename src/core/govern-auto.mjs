@@ -29,7 +29,7 @@ import { hitCounts } from "./hits.mjs";
 import { searchEntries } from "./search.mjs";
 import { dayOf, event } from "../util/log.mjs";
 import { hasModel } from "../util/llm.mjs";
-import { raise } from "./alerts.mjs";
+import { clear, raise } from "./alerts.mjs";
 
 const AUTO_STATE = join(GOVERN_DIR, "auto-state.json");
 
@@ -117,20 +117,33 @@ export async function runAutoGovern({ store, cfg = {}, dry = false, log = () => 
   // --dry 和影子模式一样：都只是预演，一条库都不写。所以 judged 记录也得带上标记，
   // 否则「先 --dry 看一遍再真跑」这一遍真跑会发现自己「没有新候选」——预演把候选吃掉了。
   const preview = shadow || dry;
+
+  // 基线在裁决之前量：它跟本轮动作无关，而且量不到（缺评测集）时得先知道——这批裁决
+  // 要是落不了地，记录就不能当成「判过」，否则补上评测集后这些候选永远轮不回来，
+  // 人只能去手改那份决议文件。
+  const evalPath = auto.evalPath || join(GOVERN_DIR, "..", "eval", "recall-pairs.json");
+  const sample = Number(auto.recallSample ?? 0);
+  const maxDrop = Number(auto.recallDropPct ?? 3);
+  const base = await recallAt5({ pairsPath: evalPath, sample, search });
+  const guardOff = !base && auto.allowNoEval !== true;
+  // 「这批结论不会落地」的三种情况：影子、--dry、缺评测集被守住。judged 记录统一带
+  // shadow 标记，条件好了重新裁决——不会永久占着候选。
+  const unlanded = preview || guardOff;
+
   const { queries, per } = hitCounts({ days: Number(g.zeroHitDays ?? 90) });
   const entries = await store.listCurrent(5000);
   const report = buildReport({ entries, per, queries, cfg });
 
   // 判过的不再送模型，但排除要在截断之前：影子模式/--dry 留下的记录不算「判过」——
   // 那些结论一条都没落地，真开的第一天不该因为预热过就「没有新候选」。
-  const judged = loadJudged({ includeShadow: preview });
+  const judged = loadJudged({ includeShadow: unlanded });
   const all = candidatesOf(report, { limit: maxCandidates, exclude: judged });
   if (!all.length) return { ok: true, reason: "没有新候选", candidates: 0, decisions: 0, applied: 0 };
 
   const take = all.slice(0, maxPerRun);
   log(`候选 ${all.length} 条，本轮判 ${take.length} 条`);
   const judgedRes = await judgeCandidates({ cfg, items: take, ...(judge ? { chat: judge } : {}) });
-  appendJudged(judgedRes.verdicts.map((v) => ({ key: v.key, action: v.action, verdict: v.verdict ?? "", ...(preview ? { shadow: true } : {}) })));
+  appendJudged(judgedRes.verdicts.map((v) => ({ key: v.key, action: v.action, verdict: v.verdict ?? "", ...(unlanded ? { shadow: true } : {}) })));
 
   const verdicts = judgedRes.verdicts.filter((v) => v.action !== "none");
   // 总库 5% 封顶：自动路径没人盯着，配额只能比手动更紧。
@@ -161,22 +174,20 @@ export async function runAutoGovern({ store, cfg = {}, dry = false, log = () => 
     return result;
   }
 
-  const evalPath = auto.evalPath || join(GOVERN_DIR, "..", "eval", "recall-pairs.json");
-  const sample = Number(auto.recallSample ?? 0);
-  const maxDrop = Number(auto.recallDropPct ?? 3);
-  const base = await recallAt5({ pairsPath: evalPath, sample, search });
   result.recallBefore = base ? Number(base.ratio.toFixed(4)) : null;
   // 没评测集就等于没守卫。自动路径一天 24 条无人值守改库，不能在没有兜底的情况下
   // 落地——宁可这轮只出决议文件，等人把 eval/recall-pairs.json 放好。要强开就显式写
   // govern.auto.allowNoEval=true，别让它成为默认行为。
-  if (!base && auto.allowNoEval !== true) {
-    result.reason = "没有可用的评测集，自动路径不落地（决议已出，要强开：govern.auto.allowNoEval=true）";
+  if (guardOff) {
+    result.reason = `没有可用的评测集，自动路径不落地（决议已出，这些候选标成「未落地」，补好 ${evalPath} 后会重新裁决；强开：govern.auto.allowNoEval=true）`;
     result.needsAttention = true;
+    raise("govern.guard", `自动治理缺评测集：${decisions.length} 条决议只出没落地，补好 eval/recall-pairs.json 后自动重判`);
     event("govern.auto", { guard: "missing-eval", decisions: decisions.length, file });
     log(result.reason);
     return result;
   }
 
+  if (base) clear("govern.guard");
   for (const part of chunk(decisions, maxBatch)) {
     const r = await applyDecisions({ store, decisions: part, cfg, total: entries.length });
     result.batches.push({ batchId: r.batchId, done: r.done.length, skipped: r.skipped.length, failed: r.failed.length, conflicts: r.conflicts.length });

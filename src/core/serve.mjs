@@ -448,6 +448,7 @@ export async function serve({ once = false, dry = false, useModel = true, interv
   // 自动治理跳过的原因只记一次：没有模型时每 10 分钟一行的「跳过」会把日志冲成流水账，
   // 真要看的失败反而被埋掉。原因变了才再记一行。
   let lastAutoSkip = "";
+  let lastAutoNote = "";
   let failures = 0;
   let lastError = null;
 
@@ -487,13 +488,16 @@ export async function serve({ once = false, dry = false, useModel = true, interv
           // 有要人看一眼的（撤回不完整、守卫没生效、缺评测集没落地）：今天不记完成，
           // 下一轮会再算一次，那时通常已经清干净（决议都在 judged 里，不会重复落地）。
           if (r?.needsAttention) {
-            log(`自动治理：需要人工确认（${r.reason ?? "撤回或守卫异常"}），今天不记完成`);
+            const note = r.reason ?? "撤回或守卫异常";
+            if (note !== lastAutoNote) log(`自动治理：需要人工确认（${note}），今天不记完成`);
+            lastAutoNote = note;
           } else if (r?.ok === false) {
             const why = r.reason ?? "原因未给";
             if (why !== lastAutoSkip) log(`自动治理：跳过（${why}），今天不记完成`);
             lastAutoSkip = why;
           } else {
             lastAutoSkip = "";
+            lastAutoNote = "";
             markAutoRun({ day: d.day, summary: { decisions: r.decisions ?? 0, applied: r.applied ?? 0, aborted: Boolean(r.aborted) } });
             log(
               `自动治理：决议 ${r.decisions ?? 0}，落地 ${r.applied ?? 0}` +
