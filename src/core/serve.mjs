@@ -474,22 +474,30 @@ export async function serve({ once = false, dry = false, useModel = true, interv
     // 放在回合开始前：跑完治理再扫新会话，落地结果对当轮写入没有影响。
     if (!once) {
       try {
-        const d = dueAuto({ cfg });
+        // 每轮重载配置：runRound 会重载，但这一块用的是外层启动时的 cfg——改
+        // govern.auto.enabled=false 想紧急停掉，不重启就停不下来。自动改库的东西，
+        // 刹车必须实时生效，代价只是每轮多读一次配置文件。
+        const cfgNow = loadConfig();
+        const d = dueAuto({ cfg: cfgNow });
         if (d.due) {
           log(`自动治理：开始（${d.day}）`);
-          const r = await beginRound("治理", () => runAutoGovern({ store: open().store, cfg, log: (m) => log("  " + m) }));
+          const r = await beginRound("治理", () => runAutoGovern({ store: open().store, cfg: cfgNow, log: (m) => log("  " + m) }));
           // 没真跑（没模型、治理被停、配置写错）就不记「今天跑过」：记了就是一整天
           // 静默不治理，而日志里只有一行，第二天才被人发现。
-          if (r?.ok === false) {
+          // 有要人看一眼的（撤回不完整、守卫没生效、缺评测集没落地）：今天不记完成，
+          // 下一轮会再算一次，那时通常已经清干净（决议都在 judged 里，不会重复落地）。
+          if (r?.needsAttention) {
+            log(`自动治理：需要人工确认（${r.reason ?? "撤回或守卫异常"}），今天不记完成`);
+          } else if (r?.ok === false) {
             const why = r.reason ?? "原因未给";
             if (why !== lastAutoSkip) log(`自动治理：跳过（${why}），今天不记完成`);
             lastAutoSkip = why;
           } else {
             lastAutoSkip = "";
-            markAutoRun({ day: d.day, summary: { decisions: r.decisions ?? 0, applied: r.applied ?? 0, aborted: Boolean(r.aborted), undoFailed: r.undo ? r.undo.failed.length + r.undo.errors.length : 0 } });
+            markAutoRun({ day: d.day, summary: { decisions: r.decisions ?? 0, applied: r.applied ?? 0, aborted: Boolean(r.aborted) } });
             log(
               `自动治理：决议 ${r.decisions ?? 0}，落地 ${r.applied ?? 0}` +
-                (r.aborted ? `（召回守卫已撤回${r.needsAttention ? "，但有没撤回来的，见告警" : ""}）` : "") +
+                (r.aborted ? "（召回守卫已撤回）" : "") +
                 (r.reason ? `，${r.reason}` : "")
             );
           }

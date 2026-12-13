@@ -166,6 +166,16 @@ export async function runAutoGovern({ store, cfg = {}, dry = false, log = () => 
   const maxDrop = Number(auto.recallDropPct ?? 3);
   const base = await recallAt5({ pairsPath: evalPath, sample, search });
   result.recallBefore = base ? Number(base.ratio.toFixed(4)) : null;
+  // 没评测集就等于没守卫。自动路径一天 24 条无人值守改库，不能在没有兜底的情况下
+  // 落地——宁可这轮只出决议文件，等人把 eval/recall-pairs.json 放好。要强开就显式写
+  // govern.auto.allowNoEval=true，别让它成为默认行为。
+  if (!base && auto.allowNoEval !== true) {
+    result.reason = "没有可用的评测集，自动路径不落地（决议已出，要强开：govern.auto.allowNoEval=true）";
+    result.needsAttention = true;
+    event("govern.auto", { guard: "missing-eval", decisions: decisions.length, file });
+    log(result.reason);
+    return result;
+  }
 
   for (const part of chunk(decisions, maxBatch)) {
     const r = await applyDecisions({ store, decisions: part, cfg, total: entries.length });
@@ -225,7 +235,7 @@ export async function runAutoGovern({ store, cfg = {}, dry = false, log = () => 
       result.needsAttention = true;
     }
   } else {
-    log("没有可用的评测集，本轮跳过召回守卫");
+    log("没有可用的评测集，本轮跳过召回守卫（allowNoEval=true）");
   }
 
   event("govern.auto", { applied: result.applied, batches: result.batches.length, file });

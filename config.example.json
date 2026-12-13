@@ -18,7 +18,8 @@
       "maxCandidates": 40,
       "recallSample": 0,
       "recallDropPct": 3,
-      "evalPath": ""
+      "evalPath": "",
+      "allowNoEval": false
     },
     "maxBatch": 8
   }

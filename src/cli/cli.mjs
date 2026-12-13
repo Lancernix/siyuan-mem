@@ -17,7 +17,7 @@ import { drop, pending, readSession } from "../core/inbox.mjs";
 import { searchEntries } from "../core/search.mjs";
 import { listTopics, listEntries } from "../core/browse.mjs";
 import { findDuplicates, pickPairs } from "../core/dups.mjs";
-import { buildReport, renderMarkdown, applyDecisions, undoBatch, undoBatches, candidatesOf, judgeCandidates, itemKey, loadJudged, appendJudged, GOVERN_DIR } from "../core/govern.mjs";
+import { buildReport, renderMarkdown, applyDecisions, undoBatch, undoBatches, candidatesOf, judgeCandidates, loadJudged, appendJudged, GOVERN_DIR } from "../core/govern.mjs";
 import { runAutoGovern } from "../core/govern-auto.mjs";
 import { hitCounts } from "../core/hits.mjs";
 import { dirname, join } from "node:path";
@@ -657,6 +657,11 @@ async function cmdGovern(args, flags) {
 
   if (flags.auto) {
     if (!hasModel(cfg)) throw new Error("还没配模型：自动治理要调模型裁决");
+    // 和 --apply 对齐：会写库的那条路必须有人明确点头。默认 shadow=true 时 --auto 只是
+    // 出决议，不用确认；shadow 关掉之后一条都不确认就改最多 24 条，这个不对称得补上。
+    if (g.shadow === false && !flags.yes) {
+      throw new Error("govern.shadow=false：这条命令会真的改库，确认请加 --yes（只想看决议就先 --dry）");
+    }
     const { store } = make();
     const r = await runAutoGovern({ store, cfg, dry: Boolean(flags.dry), log: (m) => console.log("  " + m) });
     console.log("");
@@ -741,16 +746,16 @@ async function cmdGovern(args, flags) {
   // 判过的题跳过：一题一次调用，跑全量要十几分钟，中途断了不该从头再花一遍。
   const judged = loadJudged();
   const want = flags.judge === true ? 12 : Number(flags.judge) || 12;
-  const all = candidatesOf(report, { limit: 1000 });
-  // 先剔已判再截断：--judge 24 的意思是「再判 24 题」，不是「只从头部 24 题里挑」。
-  // 按后者算，第二遍跑只会剩下头部漏掉的那一两题，进度永远推不动。
-  const fresh = all.filter((it) => !judged.has(itemKey(it)));
+  // 排除要在截断之前：先取头部 1000 再剔已判，判满 1000 之后每轮都会「没有要裁决的
+  // 候选」，而库里后面那些条目一次都没被看过——实测 9000 条候选、每轮 24 题，第 43
+  // 轮就开始空转。
+  const fresh = candidatesOf(report, { limit: 1000, exclude: judged });
   const items = fresh.slice(0, want);
   if (!items.length) {
-    console.log(`\n没有要裁决的候选（${all.length} 题都判过了，结果在 ${join(GOVERN_DIR, "judged.jsonl")}）。`);
+    console.log(`\n没有要裁决的候选（报告里已经没有没判过的条目，判过的记录在 ${join(GOVERN_DIR, "judged.jsonl")}）。`);
     return;
   }
-  console.log(`\n候选 ${all.length} 题，已判 ${all.length - fresh.length}，这次判 ${items.length} 题（剩 ${fresh.length - items.length} 未判）…`);
+  console.log(`\n候选 ${fresh.length} 题没判过，这次判 ${items.length} 题（剩 ${fresh.length - items.length} 未判）…`);
   const r = await judgeCandidates({ cfg, items });
   appendJudged(r.verdicts.map((v) => ({ key: v.key, action: v.action, verdict: v.verdict ?? "" })));
   const verdicts = r.verdicts.filter((v) => v.action !== "none");

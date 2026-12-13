@@ -226,7 +226,8 @@ test("自动一轮也受总库 5% 和 maxBatch 双重限制", async () => {
     const verdicts = Array.from({ length: n }, (_, k) => ({ i: k + 1, verdict: "same", keep: "1", why: "同一条" }));
     return { text: JSON.stringify({ verdicts }) };
   };
-  const r = await runAutoGovern({ store, cfg: cfgOf({}, { maxPerRun: 24 }), judge, search: async () => ({ hits: [] }) });
+  // 这条测的是配额，不是守卫：显式允许没有评测集时落地，否则会被「缺评测集不落地」挡住
+  const r = await runAutoGovern({ store, cfg: cfgOf({}, { maxPerRun: 24, allowNoEval: true }), judge, search: async () => ({ hits: [] }) });
   assert.equal(r.decisions, 5, "100 条库的 5% 是 5 条");
   assert.equal(r.applied, 5);
   assert.ok(r.batches.every((b) => b.done <= 8), "单批不超过 maxBatch");
@@ -379,4 +380,21 @@ test("同一毫秒落两批不会互相顶掉备份", async () => {
   const b = await applyDecisions({ store, decisions: [{ id: "col2", action: "archive" }], cfg, total: 100, now });
   assert.notEqual(a.batchId, b.batchId);
   assert.ok(existsSync(a.backupPath) && existsSync(b.backupPath), "两批的备份都得留着，否则 undo 只能撤一半");
+});
+
+test("没有评测集：自动路径只出决议，不落地", async () => {
+  const entries = pairEntries(6, "noeval");
+  const store = fakeStore(entries);
+  // 判「同一条」→ 有真决议，但守卫不可用
+  const judge = async (cfg, { messages }) => {
+    const n = (messages[1].content.match(/^## \d+ /gm) || []).length;
+    return { text: JSON.stringify({ verdicts: Array.from({ length: n }, (_, k) => ({ i: k + 1, verdict: "same", keep: "1", why: "同一条" })) }) };
+  };
+  const r = await runAutoGovern({ store, cfg: cfgOf({}, { evalPath: join(GOVERN_DIR, "nope-no-eval.json") }), judge });
+  assert.ok(r.decisions > 0, "决议还是要出，人能看到这轮想动什么");
+  assert.equal(r.applied, 0, "没有守卫就不许落地");
+  assert.equal(store.calls.length, 0);
+  assert.equal(r.needsAttention, true);
+  assert.match(r.reason, /没有可用的评测集/);
+  assert.ok(existsSync(r.file));
 });
