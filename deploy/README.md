@@ -34,6 +34,17 @@ docker ps --format '{{.Names}}\t{{.Ports}}' | grep -i siyuan
 git clone <repo> ~/siyuan-mem && cd ~/siyuan-mem/deploy
 ```
 
+**这台机器上的副本只是 git 的一个检出，不是第二个源。** 规矩就三条：
+
+- 不许在服务器上编辑被跟踪的文件。要改就改仓库、推上去、机器上 `git pull --ff-only`。
+  救火时当场改过的，当轮补回仓库，别过夜。
+- 副本里不许留本地分支或本地提交。历史重写过（旧克隆停在旧历史）就删掉重新 clone，
+  不要试图 `pull` 合并两套历史。
+- 进不了仓库的只有三样：`deploy/.env`（密钥）、`deploy/data`（运行现场）、镜像本身
+  （构建产物）。它们的模板进仓库（`.env.example`、`config.example.json`）。
+
+查有没有漂：`git -C ~/siyuan-mem status --short --ignored=no` 应该是空的。
+
 ## 2. 配置
 
 ```bash
